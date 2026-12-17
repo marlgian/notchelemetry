@@ -893,6 +893,7 @@ struct NotchApp {
     last_ppp: f32,
     display_watcher: DisplayChangeWatcher,
     hidden_for_fullscreen: bool,
+    fullscreen_override: bool,
     last_work_rect: Rect,
     last_work_check: Instant,
     win_rect: Rect,
@@ -1007,10 +1008,10 @@ impl NotchApp {
                         return;
                     }
                 }
-                if st.fullscreen_active {
-                    should_wake = st.perf_mode;
-                } else if st.is_open || st.dragging {
+                if st.is_open || st.dragging {
                     should_wake = true;
+                } else if st.fullscreen_active {
+                    should_wake = st.perf_mode;
                 } else {
                     // When collapsed, wake UI ONLY if an enabled pill metric actually changed
                     // (or in --perf mode once per second so the perf logger ticks cleanly).
@@ -1189,6 +1190,7 @@ impl NotchApp {
             last_ppp: 1.0,
             display_watcher,
             hidden_for_fullscreen: false,
+            fullscreen_override: false,
             last_work_rect: work,
             last_work_check: now - Duration::from_secs(5),
             win_rect: init_win,
@@ -1810,8 +1812,38 @@ impl eframe::App for NotchApp {
                 }
             }
         }
+        // Handle system tray icon actions (left-click = open/show even in fullscreen, right-click Quit)
+        if self.display_watcher.take_tray_quit() {
+            self.display_watcher.set_tray_visible(false);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        let tray_open = self.display_watcher.take_tray_open();
+        if tray_open {
+            if self.hidden_for_fullscreen {
+                self.fullscreen_override = true;
+                self.hidden_for_fullscreen = false;
+                self.display_watcher.set_tray_visible(false);
+                self.perf.vp_cmds += 1;
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                work = self.sync_overlay_window(ctx, ppp, now);
+                self.telemetry
+                    .set_sample_mask(compute_sample_mask(true, &self.cfg.pill_metrics));
+                self.request_open(ctx, work);
+            } else if self.target_open {
+                self.request_close(ctx, work, "tray_click");
+            } else {
+                self.request_open(ctx, work);
+            }
+        }
+
+        if !fullscreen_active {
+            self.fullscreen_override = false;
+        }
+
         let want_hidden = self.cfg.auto_hide_fullscreen
             && fullscreen_active
+            && !self.fullscreen_override
             && !self.dragging_free
             && !self.show_settings
             && !self.dialog_open
@@ -1830,24 +1862,35 @@ impl eframe::App for NotchApp {
                     self.pos_spring.snap_to(slot.center());
                     self.open_spring.snap_to(0.0);
                     self.r_spring.snap_to(16.0);
+                    let need_win = compact_dock_window_rect(
+                        work,
+                        self.cfg.dock_edge,
+                        self.cfg.dock_ratio,
+                        col_sz,
+                        0.0,
+                    );
+                    self.commit_window_rect_now(ctx, need_win);
                 }
                 self.anim_active.store(false, Ordering::Relaxed);
                 self.telemetry.set_sample_mask(0);
-                self.perf.vp_cmds += 1;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                return;
+                // Show system tray icon while hidden so user can tap it to open even during fullscreen.
+                // Keep ROOT Visible(true) with alpha=0 + MousePassthrough(true) instead of Visible(false),
+                // because Windows stops dispatching WM_PAINT/RedrawRequested to hidden HWNDs (which
+                // previously left NOTCHelemetry stuck invisible after exiting a fullscreen game!).
+                self.display_watcher.set_tray_visible(true);
             } else {
-                self.perf.vp_cmds += 2;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                self.display_watcher.set_tray_visible(false);
+                self.perf.vp_cmds += 1;
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
                 work = self.sync_overlay_window(ctx, ppp, now);
-                ctx.request_repaint();
+                self.telemetry.set_sample_mask(compute_sample_mask(
+                    self.target_open,
+                    &self.cfg.pill_metrics,
+                ));
+                request_single_repaint(ctx);
             }
-        } else if self.hidden_for_fullscreen {
-            self.anim_active.store(false, Ordering::Relaxed);
-            return;
         }
-        if trigger_dismiss {
+        if trigger_dismiss && !self.hidden_for_fullscreen {
             self.request_close(ctx, work, "outside_click");
         }
 
@@ -2307,6 +2350,11 @@ impl eframe::App for NotchApp {
             if self.show_settings {
                 self.show_settings = false;
             }
+            if self.fullscreen_override && fullscreen_active {
+                // User opened from tray during fullscreen and now collapsed it: tuck back into tray
+                self.fullscreen_override = false;
+                request_single_repaint(ctx);
+            }
             if let Some(t0) = self.close_session_start.take() {
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.debug_log_lines.push(format!(
@@ -2364,10 +2412,11 @@ impl eframe::App for NotchApp {
             self.resize_clear_stage = 2;
         }
 
+        let paint_empty = hide_for_resize || self.hidden_for_fullscreen;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                if hide_for_resize {
+                if paint_empty {
                     return;
                 }
                 // === 1. DRAG GUIDES ("NEVER GET LOST") & MAGNETIC SNAP OVERLAY ===
@@ -2919,29 +2968,34 @@ impl eframe::App for NotchApp {
                 || (!self.dragging_free && self.drag_guide_alpha > 0.001));
 
         // Interaction-driven animations ONLY (zero idle/ambient wake-ups!)
-        let interactive_anim = !self.pos_spring.is_settled()
-            || !self.w_spring.is_settled()
-            || !self.h_spring.is_settled()
-            || !self.r_spring.is_settled()
-            || !self.open_spring.is_settled()
-            || !self.scale_spring.is_settled()
-            || !self.hover_lean.is_settled()
-            || !self.blob.is_settled()
-            || !self.ripples.is_empty()
-            || self.dragging_free
-            || self.drag_pending_after_collapse
-            || self.landing_pending
-            || drag_guide_fading
-            || self.compact_shrink_at.is_some()
-            || self.resize_clear_stage > 0
-            || hide_for_resize;
+        let interactive_anim = !self.hidden_for_fullscreen
+            && (!self.pos_spring.is_settled()
+                || !self.w_spring.is_settled()
+                || !self.h_spring.is_settled()
+                || !self.r_spring.is_settled()
+                || !self.open_spring.is_settled()
+                || !self.scale_spring.is_settled()
+                || !self.hover_lean.is_settled()
+                || !self.blob.is_settled()
+                || !self.ripples.is_empty()
+                || self.dragging_free
+                || self.drag_pending_after_collapse
+                || self.landing_pending
+                || drag_guide_fading
+                || self.compact_shrink_at.is_some()
+                || self.resize_clear_stage > 0
+                || hide_for_resize);
 
         self.was_animating = interactive_anim;
         self.anim_active.store(interactive_anim, Ordering::Relaxed);
-        self.telemetry.set_sample_mask(compute_sample_mask(
-            self.target_open,
-            &self.cfg.pill_metrics,
-        ));
+        if self.hidden_for_fullscreen {
+            self.telemetry.set_sample_mask(0);
+        } else {
+            self.telemetry.set_sample_mask(compute_sample_mask(
+                self.target_open,
+                &self.cfg.pill_metrics,
+            ));
+        }
 
         // Determine if OS window has transparent margins around the blob (needs passthrough tracking)
         let has_transparent_margin = (self.win_rect.width() - blob_rect.width()).abs() > 2.0
@@ -2956,8 +3010,16 @@ impl eframe::App for NotchApp {
             st.pinned = self.pinned_open || self.show_settings || self.dialog_open;
             st.in_settings = self.show_settings || self.dialog_open;
             st.dragging = self.dragging_free || self.drag_pending_after_collapse;
-            st.needs_passthrough_watch = has_transparent_margin && !st.dragging && !st.in_settings;
-            if st.dragging || st.in_settings || !has_transparent_margin {
+            st.needs_passthrough_watch = !self.hidden_for_fullscreen
+                && has_transparent_margin
+                && !st.dragging
+                && !st.in_settings;
+            if self.hidden_for_fullscreen {
+                st.is_open = false;
+                st.dragging = false;
+                st.want_passthrough = true;
+                desired_passthrough = true;
+            } else if st.dragging || st.in_settings || !has_transparent_margin {
                 st.want_passthrough = false;
                 desired_passthrough = false;
             }

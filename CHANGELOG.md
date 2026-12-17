@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-18
+
+### Added
+- **System tray icon while hidden for fullscreen (`src/monitor.rs`, `src/main.rs`):** Added a native Win32 `Shell_NotifyIconW` tray icon (zero extra crates, reusing the existing 0%-CPU `GetMessageW` watcher thread and the embedded `assets/icon.ico`) that appears whenever **Auto-hide on fullscreen** hides the notch. Left-clicking opens the dashboard immediately even during a fullscreen app/game (and tucks it back into the tray once collapsed if still in fullscreen); right-clicking opens a menu with **Open NOTCHelemetry** and **Quit**.
+
+### Fixed
+- **Notch staying stuck invisible after exiting fullscreen games (`src/main.rs`):** Replaced `ViewportCommand::Visible(false)` during fullscreen auto-hide (which caused Windows to stop dispatching `WM_PAINT` / `RedrawRequested` so the app could not wake up when exiting a game) with an `alpha = 0` transparent, `MousePassthrough(true)` state while keeping `Visible(true)`, `sample_mask = 0`, and the watcher asleep on `Condvar`. Exiting fullscreen now restores the notch immediately on the next 1 Hz tick, and live telemetry continues updating if opened from the tray during fullscreen.
+
 ## [0.6.3] - 2026-12-17
 
 ### Fixed
