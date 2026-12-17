@@ -17,6 +17,6 @@ AppsAndFeaturesEntries:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/marlgian/notchelemetry/releases/download/v0.6.0/NOTCHelemetry-0.6.0-x64.msi
-    InstallerSha256: 6FCF701D0099A07714C175F98D9B1AF61266985EFC57AC031B88279B0C1FCA6D
+    InstallerSha256: FB4EA98473428993839958EAE0ED536DEDB9731A686337914E16432CB09ADF48
 ManifestType: installer
 ManifestVersion: 1.6.0
