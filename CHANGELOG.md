@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-17
+
+### Fixed
+- **Invisible / click-through / opaque-black drag overlay regression from v0.6.2 (`src/main.rs`):** Replaced the secondary `eframe` deferred viewport (which suffered from `repaint_delay` latching when hidden, click-through while dragging, and opaque-black WGL backgrounds on Windows in `eframe` 0.31) with a single-window 2-stage transparent clear-before-resize (`pending_win_rect` / `resize_clear_stage`). Before resizing to or from full-screen, the window swaps transparent (`alpha = 0`) frames so DWM stretches only invisible pixels, while preserving full per-pixel transparency, `MousePassthrough(false)` during drag, and `0.00%` idle CPU.
+
 ## [0.6.2] - 2026-12-17
 
 ### Fixed
