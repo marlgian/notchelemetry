@@ -6,11 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-17
+
 ### Added
+- **GPU Usage, VRAM & Temperature (`src/telemetry.rs`, `src/main.rs`):**
+  - Reads native Windows PDH `\GPU Engine(*engtype_3D)\Utilization Percentage` on the existing 1 Hz background thread (works across Intel UHD/Arc, AMD, and NVIDIA with zero extra drivers or crates), aggregating per-adapter LUID so multi-GPU systems report the busiest GPU (`0–100%`).
+  - Incrementally refreshes dynamic GPU engine instances every 5s (and adapter memory every 15s) using `PdhRemoveCounter` on exited processes so zero counters leak and 1 Hz sample time stays flat.
+  - Reads `\GPU Adapter Memory(*)\Dedicated Usage` and `Shared Usage`, plus any GPU-named native ACPI thermal zone when exposed by the platform (gracefully omitted / `—` on iGPUs or VMs without Admin or subprocesses).
+  - Added a GPU gradient bar row to the expanded dashboard and synthetic GPU metrics to `--demo-fixed`.
+- **Multi-Monitor Support (`src/monitor.rs`):**
+  - Replaced single-monitor `SPI_GETWORKAREA` calls with `EnumDisplayMonitors`, `GetMonitorInfoW`, and `GetDpiForMonitor` (per-monitor work area and DPI scaling).
+  - Supports seamless dragging across monitors with per-monitor Drag Guides, ghost preview, and `24 px` off-screen clamp.
+  - Persists `monitor_id` in `config.json` (`#[serde(default)]`, falling back to primary if disconnected), adds a Display selector and primary Top-center reset in Settings, and listens for `WM_DISPLAYCHANGE` / taskbar `SPI_SETWORKAREA` via a zero-CPU blocking hidden-window `GetMessageW` watcher.
+- **Customizable Collapsed Pill Metrics (`src/config.rs`, `src/main.rs`):**
+  - Added `pill_metrics` toggles in Settings (`CPU %`, `Temp °C`, `GHz`, `RAM`, `GPU %`, `Net`, `Battery`), saved with `#[serde(default)]` and defaulting to the existing CPU / Temp / GHz / RAM set (minimum 1 active; battery-only safely falls back to CPU % when no battery is present).
+  - Dynamically sizes horizontal pill width and vertical pill height from enabled metrics while preserving the `144 px` `MIN_WIN_W` floor for Right-edge docking, and filters the 1 Hz wake key to enabled metrics only.
+  - Wrapped Settings in a vertical scroll area capped to the active monitor work area height so it never clips on compact or high-DPI screens.
+- **Auto-Hide on Fullscreen:**
+  - Added `auto_hide_fullscreen` (`#[serde(default)]`, **default ON**) with a Settings toggle, checking `SHQueryUserNotificationState` once per second on the existing telemetry callback to hide the notch during fullscreen apps, games, or presentations and restore it on exit with zero extra idle CPU.
+- **WinGet & Scoop Packaging + Automated Release Workflow:**
+  - Added WinGet manifests (`packaging/winget/MarlGian.NOTCHelemetry*.yaml`, schema `1.6.0`) and Scoop manifest (`packaging/scoop/notchelemetry.json` with `checkver` and `autoupdate`).
+  - Updated `scripts/release.ps1` to emit `dist\SHA256SUMS.txt` and support `-UpdateManifests` to stamp version, release date, and SHA-256 hashes.
+  - Added `.github/workflows/release.yml` triggered on `v*` tags to verify tag/version parity, build EXE + MSI with path remapping and `/DEBUG:NONE`, verify 0 `.pdb` files, and publish assets + checksums to GitHub Releases.
 - **Open-source release preparation:** Added MIT `LICENSE`, `THIRD_PARTY_NOTICES.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, GitHub issue/PR templates, Windows CI workflow (`cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release`, `cargo test`), Dependabot config, and `scripts/release.ps1` with runtime `--remap-path-prefix` and SHA-256 output.
 - **Demo & clean capture support:** Added `--demo` (`NOTCH_DEMO=1`) isolated config mode using built-in Windows apps via `%SystemRoot%`, `--demo-fixed` synthetic telemetry mode, and clean privacy-verified README screenshots & GIFs under `docs/images/`.
 
 ### Changed
+- **Dynamic Settings version footer:** Replaced the hardcoded version label in the Settings footer with `env!("CARGO_PKG_VERSION")` so it stays in sync with `Cargo.toml`.
 - **Windows MSI installer polish:** Replaced the installer license text with the MIT License (`Copyright (c) 2026 MarlGian`) plus the unslop CC BY 4.0 attribution, replaced the default WiX dialog/banner graphics with custom NOTCHelemetry notch icon bitmaps (`installer/banner.bmp`, `installer/dialog.bmp`), and made **Run on Windows startup** and **Add Desktop icon** optional features off by default (`Level="1000"`).
 - **CPU chart startup:** Stopped pre-filling 60 zero samples at startup; the CPU load chart now begins at the first real telemetry sample with a soft left-edge fade-in so there is no hard vertical cliff on the left.
 

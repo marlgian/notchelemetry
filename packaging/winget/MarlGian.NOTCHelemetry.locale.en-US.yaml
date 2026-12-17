@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: MarlGian.NOTCHelemetry
+PackageVersion: 0.6.0
+PackageLocale: en-US
+Publisher: MarlGian
+PublisherUrl: https://github.com/marlgian
+PublisherSupportUrl: https://github.com/marlgian/notchelemetry/issues
+PackageName: NOTCHelemetry
+PackageUrl: https://github.com/marlgian/notchelemetry
+License: MIT
+LicenseUrl: https://github.com/marlgian/notchelemetry/blob/main/LICENSE
+Copyright: Copyright (c) 2026 MarlGian
+ShortDescription: Lightweight Windows desktop notch hardware monitor and quick app launcher.
+Description: >-
+  NOTCHelemetry is a lightweight, native Windows desktop notch hardware monitor
+  and quick app launcher with interaction-driven spring physics, multi-monitor
+  4-edge magnetic docking, customizable pill metrics, and native 1 Hz Win32/PDH
+  telemetry for CPU, GPU, memory, storage, network, battery, and uptime.
+Moniker: notchelemetry
+Tags:
+  - hardware-monitor
+  - system-monitor
+  - telemetry
+  - notch
+  - launcher
+  - overlay
+  - cpu
+  - gpu
+ReleaseNotesUrl: https://github.com/marlgian/notchelemetry/releases/tag/v0.6.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

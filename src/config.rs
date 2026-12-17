@@ -12,7 +12,10 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, ShellExecuteW, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -55,6 +58,60 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PillMetrics {
+    #[serde(default = "default_true")]
+    pub cpu_percent: bool,
+    #[serde(default = "default_true")]
+    pub cpu_ghz: bool,
+    #[serde(default = "default_true")]
+    pub temp_c: bool,
+    #[serde(default = "default_true")]
+    pub ram: bool,
+    #[serde(default)]
+    pub gpu_percent: bool,
+    #[serde(default)]
+    pub net: bool,
+    #[serde(default)]
+    pub battery: bool,
+}
+
+impl Default for PillMetrics {
+    fn default() -> Self {
+        Self {
+            cpu_percent: true,
+            cpu_ghz: true,
+            temp_c: true,
+            ram: true,
+            gpu_percent: false,
+            net: false,
+            battery: false,
+        }
+    }
+}
+
+impl PillMetrics {
+    pub fn enabled_count(&self) -> usize {
+        usize::from(self.cpu_percent)
+            + usize::from(self.cpu_ghz)
+            + usize::from(self.temp_c)
+            + usize::from(self.ram)
+            + usize::from(self.gpu_percent)
+            + usize::from(self.net)
+            + usize::from(self.battery)
+    }
+
+    pub fn ensure_at_least_one(&mut self) {
+        if self.enabled_count() == 0 {
+            self.cpu_percent = true;
+        }
+    }
+
+    pub fn can_toggle_off(&self, currently_enabled: bool) -> bool {
+        !currently_enabled || self.enabled_count() > 1
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     pub theme_mode: ThemeMode,
@@ -74,6 +131,15 @@ pub struct AppConfig {
     pub show_drag_guides: bool,
     #[serde(default)]
     pub guide_intensity: GuideIntensity,
+    /// Persisted docked monitor device identifier (e.g. `\\.\DISPLAY1`). `None` = primary monitor.
+    #[serde(default)]
+    pub monitor_id: Option<String>,
+    /// Compact metrics displayed on the collapsed pill (at least 1 always enabled).
+    #[serde(default)]
+    pub pill_metrics: PillMetrics,
+    /// Automatically hide the notch when a fullscreen app, game, or presentation is active.
+    #[serde(default = "default_true")]
+    pub auto_hide_fullscreen: bool,
 }
 
 impl Default for AppConfig {
@@ -89,6 +155,9 @@ impl Default for AppConfig {
             allow_floating: false,
             show_drag_guides: true,
             guide_intensity: GuideIntensity::Normal,
+            monitor_id: None,
+            pill_metrics: PillMetrics::default(),
+            auto_hide_fullscreen: true,
         }
     }
 }
@@ -312,7 +381,8 @@ fn config_path() -> PathBuf {
 pub fn load_config() -> AppConfig {
     let path = config_path();
     if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
+        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+            cfg.pill_metrics.ensure_at_least_one();
             return cfg;
         }
     }
@@ -505,5 +575,17 @@ pub fn is_windows_animation_enabled() -> bool {
         enabled.as_bool()
     } else {
         true
+    }
+}
+
+/// Returns `true` when Windows reports a fullscreen application, D3D fullscreen game,
+/// or presentation mode in the foreground (via `SHQueryUserNotificationState`).
+pub fn is_fullscreen_active() -> bool {
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(state) => matches!(
+            state,
+            QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
+        ),
+        Err(_) => false,
     }
 }

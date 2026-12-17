@@ -10,12 +10,15 @@
     Download portable WiX Toolset v3.14 into $env:TEMP if candle.exe/light.exe are not on PATH.
 .PARAMETER OutDir
     Output directory for the built .msi (defaults to .\dist).
+.PARAMETER UpdateManifests
+    Stamp the built version, release date, and SHA-256 hashes into packaging/winget and packaging/scoop manifests.
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipMsi,
     [switch]$DownloadWix,
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    [switch]$UpdateManifests
 )
 
 $ErrorActionPreference = "Stop"
@@ -72,7 +75,11 @@ Write-Host ""
 Write-Host "EXE:    $exePath"
 Write-Host "SHA256: $exeHash"
 
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+$checksumLines = @("$exeHash  NOTCHelemetry.exe")
+
 if ($SkipMsi) {
+    Set-Content -Path (Join-Path $OutDir "SHA256SUMS.txt") -Value $checksumLines -Encoding ascii
     exit 0
 }
 
@@ -132,6 +139,51 @@ try {
 }
 
 $msiHash = (Get-FileHash -Algorithm SHA256 -Path $msiPath).Hash.ToLowerInvariant()
+$msiHashUpper = $msiHash.ToUpperInvariant()
+$msiFileName = "NOTCHelemetry-$Version-x64.msi"
 Write-Host ""
 Write-Host "MSI:    $msiPath"
 Write-Host "SHA256: $msiHash"
+
+$checksumLines += "$msiHash  $msiFileName"
+$sumsPath = Join-Path $OutDir "SHA256SUMS.txt"
+Set-Content -Path $sumsPath -Value $checksumLines -Encoding ascii
+Write-Host "SUMS:   $sumsPath"
+
+if ($UpdateManifests) {
+    $releaseDate = (Get-Date -Format "yyyy-MM-dd")
+    $wingetDir = Join-Path $RepoRoot "packaging\winget"
+    $wgVersion = Join-Path $wingetDir "MarlGian.NOTCHelemetry.yaml"
+    $wgInstaller = Join-Path $wingetDir "MarlGian.NOTCHelemetry.installer.yaml"
+    $wgLocale = Join-Path $wingetDir "MarlGian.NOTCHelemetry.locale.en-US.yaml"
+    $scoopFile = Join-Path $RepoRoot "packaging\scoop\notchelemetry.json"
+
+    if (Test-Path $wgVersion) {
+        $c = Get-Content $wgVersion -Raw
+        $c = [regex]::Replace($c, '(?m)^PackageVersion:\s*.*$', "PackageVersion: $Version")
+        [System.IO.File]::WriteAllText($wgVersion, $c, [System.Text.UTF8Encoding]::new($false))
+    }
+    if (Test-Path $wgInstaller) {
+        $c = Get-Content $wgInstaller -Raw
+        $c = [regex]::Replace($c, '(?m)^PackageVersion:\s*.*$', "PackageVersion: $Version")
+        $c = [regex]::Replace($c, '(?m)^ReleaseDate:\s*.*$', "ReleaseDate: $releaseDate")
+        $c = [regex]::Replace($c, '(?m)^(\s*DisplayVersion:\s*).*$', "`${1}$Version.0")
+        $c = [regex]::Replace($c, '(?m)^(\s*InstallerUrl:\s*).*$', "`${1}https://github.com/marlgian/notchelemetry/releases/download/v$Version/$msiFileName")
+        $c = [regex]::Replace($c, '(?m)^(\s*InstallerSha256:\s*).*$', "`${1}$msiHashUpper")
+        [System.IO.File]::WriteAllText($wgInstaller, $c, [System.Text.UTF8Encoding]::new($false))
+    }
+    if (Test-Path $wgLocale) {
+        $c = Get-Content $wgLocale -Raw
+        $c = [regex]::Replace($c, '(?m)^PackageVersion:\s*.*$', "PackageVersion: $Version")
+        $c = [regex]::Replace($c, '(?m)^ReleaseNotesUrl:\s*.*$', "ReleaseNotesUrl: https://github.com/marlgian/notchelemetry/releases/tag/v$Version")
+        [System.IO.File]::WriteAllText($wgLocale, $c, [System.Text.UTF8Encoding]::new($false))
+    }
+    if (Test-Path $scoopFile) {
+        $c = Get-Content $scoopFile -Raw
+        $c = [regex]::Replace($c, '"version":\s*"[^"]*"', "`"version`": `"$Version`"")
+        $c = [regex]::Replace($c, '("64bit":\s*\{\s*"url":\s*)"[^"]*"', "`$1`"https://github.com/marlgian/notchelemetry/releases/download/v$Version/NOTCHelemetry.exe`"")
+        $c = [regex]::Replace($c, '"hash":\s*"[^"]*"', "`"hash`": `"$exeHash`"")
+        [System.IO.File]::WriteAllText($scoopFile, $c, [System.Text.UTF8Encoding]::new($false))
+    }
+    Write-Host "Updated WinGet & Scoop manifests for v$Version."
+}

@@ -1,0 +1,30 @@
+{
+    "version": "0.6.0",
+    "description": "Lightweight Windows desktop notch hardware monitor and quick app launcher",
+    "homepage": "https://github.com/marlgian/notchelemetry",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/marlgian/notchelemetry/releases/download/v0.6.0/NOTCHelemetry.exe",
+            "hash": "d090277347e640df8287f10735be68ca1ecc88168023380d7aa04a86cdb58cf2"
+        }
+    },
+    "bin": "NOTCHelemetry.exe",
+    "shortcuts": [
+        [
+            "NOTCHelemetry.exe",
+            "NOTCHelemetry"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/marlgian/notchelemetry/releases/download/v0.6.0/NOTCHelemetry.exe"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}

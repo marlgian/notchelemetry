@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: MarlGian.NOTCHelemetry
+PackageVersion: 0.6.0
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.18362.0
+InstallerType: wix
+Scope: user
+UpgradeBehavior: install
+ReleaseDate: 2026-12-17
+AppsAndFeaturesEntries:
+  - DisplayName: NOTCHelemetry
+    Publisher: MarlGian
+    DisplayVersion: 0.6.0.0
+    UpgradeCode: '{B7E4C9A1-6D2F-4E8B-9A3C-5F1E2D4C8B0A}'
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/marlgian/notchelemetry/releases/download/v0.6.0/NOTCHelemetry-0.6.0-x64.msi
+    InstallerSha256: 6FCF701D0099A07714C175F98D9B1AF61266985EFC57AC031B88279B0C1FCA6D
+ManifestType: installer
+ManifestVersion: 1.6.0

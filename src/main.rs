@@ -2,13 +2,15 @@
 
 mod config;
 mod icons;
+mod monitor;
 mod physics;
 mod telemetry;
 
 use config::{
-    is_desktop_shortcut_present, is_startup_enabled, is_windows_animation_enabled, launch_shortcut,
-    load_config, pick_app_file, save_config, set_config_dir_override, set_desktop_shortcut,
-    set_startup_enabled, AppConfig, AppShortcut, DockEdge, GuideIntensity, Palette, ThemeMode,
+    is_desktop_shortcut_present, is_fullscreen_active, is_startup_enabled,
+    is_windows_animation_enabled, launch_shortcut, load_config, pick_app_file, save_config,
+    set_config_dir_override, set_desktop_shortcut, set_startup_enabled, AppConfig, AppShortcut,
+    DockEdge, GuideIntensity, Palette, PillMetrics, ThemeMode,
 };
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
@@ -16,26 +18,29 @@ use eframe::egui::{
     Vec2, ViewportCommand,
 };
 use icons::IconLoader;
+use monitor::{
+    enumerate_monitors, monitor_containing_point_px, primary_monitor, resolve_monitor,
+    DisplayChangeWatcher, MonitorInfo,
+};
 use physics::{
     build_exact_rounded_rect, build_gooey_neck_polygon, clamp_blob_in_work_area,
     compute_magnetic_snap, docked_slot_rect, nearest_edge_slot, sample_rounded_rect_perimeter,
     GooeyBlob, MagneticSnap, Ripple, Spring, Spring2D, MAX_FRAME_DT, SNAP_RADIUS,
 };
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::hash::{Hash, Hasher};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
 use telemetry::{current_thread_cpu_us, TelemetryService};
-use windows::Win32::Foundation::{FILETIME, POINT, RECT};
+use windows::Win32::Foundation::{FILETIME, POINT};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SetCursorPos, SystemParametersInfoW, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
 // Design tokens (8px grid)
 const WIN_PAD: f32 = 16.0;
@@ -44,10 +49,10 @@ const CARD_GAP: f32 = 10.0;
 const CARD_RADIUS: u8 = 16;
 
 // Collapsed pill dimensions
-const HORIZ_PILL_W: f32 = 276.0;
 const HORIZ_PILL_H: f32 = 32.0;
 const VERT_PILL_W: f32 = 56.0;
-const VERT_PILL_H: f32 = 168.0;
+/// Minimum top-level window width matching Windows `SM_CXMINTRACK` floor (~136px).
+const MIN_WIN_W: f32 = 144.0;
 
 // Expanded panel width
 const EXPANDED_W: f32 = 356.0;
@@ -83,21 +88,83 @@ struct SharedState {
     stop: bool,
     last_pill_key: u64,
     perf_mode: bool,
+    pill_metrics: PillMetrics,
+    auto_hide_fullscreen: bool,
+    fullscreen_active: bool,
 }
 
-fn pill_readout_key(snap: &telemetry::TelemetrySnapshot) -> u64 {
-    let cpu = snap.cpu_percent.round().clamp(0.0, 200.0) as u64;
-    let temp = snap
-        .temp_c
-        .map(|t| (t.round().clamp(0.0, 250.0) as u64) + 1)
-        .unwrap_or(0);
-    let ghz = if snap.cpu_mhz >= 1000.0 {
-        (snap.cpu_mhz / 100.0).round().clamp(0.0, 1000.0) as u64
+fn effective_pill_metrics(metrics: &PillMetrics, has_battery: bool) -> PillMetrics {
+    let mut m = *metrics;
+    if !has_battery {
+        m.battery = false;
+    }
+    m.ensure_at_least_one();
+    m
+}
+
+fn format_rate_compact(bps: f64) -> String {
+    if bps >= 1024.0 * 1024.0 {
+        format!("{:.1}M", bps / (1024.0 * 1024.0))
+    } else if bps >= 1024.0 {
+        format!("{:.0}K", bps / 1024.0)
     } else {
-        0
-    };
-    let ram = (snap.ram_used_gb * 10.0).round().clamp(0.0, 10000.0) as u64;
-    (cpu << 40) | (temp << 28) | (ghz << 16) | ram
+        format!("{:.0}B", bps)
+    }
+}
+
+fn format_vram_mb(mb: f32) -> String {
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{:.0} MB", mb)
+    }
+}
+
+fn pill_readout_key(snap: &telemetry::TelemetrySnapshot, metrics: &PillMetrics) -> u64 {
+    let m = effective_pill_metrics(metrics, snap.battery.is_some());
+    let mut h = DefaultHasher::new();
+    m.hash(&mut h);
+    if m.cpu_percent {
+        (snap.cpu_percent.round().clamp(0.0, 200.0) as u32).hash(&mut h);
+    }
+    if m.temp_c {
+        snap.temp_c
+            .map(|t| (t.round().clamp(0.0, 250.0) as u32) + 1)
+            .unwrap_or(0)
+            .hash(&mut h);
+    }
+    if m.cpu_ghz {
+        let ghz = if snap.cpu_mhz >= 1000.0 {
+            (snap.cpu_mhz / 100.0).round().clamp(0.0, 1000.0) as u32
+        } else {
+            0
+        };
+        ghz.hash(&mut h);
+    }
+    if m.ram {
+        (snap.ram_used_gb * 10.0)
+            .round()
+            .clamp(0.0, 10000.0)
+            .to_bits()
+            .hash(&mut h);
+    }
+    if m.gpu_percent {
+        snap.gpu_percent
+            .map(|g| (g.round().clamp(0.0, 100.0) as u32) + 1)
+            .unwrap_or(0)
+            .hash(&mut h);
+    }
+    if m.net {
+        format_rate_compact(snap.net_rx_bps).hash(&mut h);
+        format_rate_compact(snap.net_tx_bps).hash(&mut h);
+    }
+    if m.battery {
+        if let Some(ref b) = snap.battery {
+            b.percent.hash(&mut h);
+            b.charging.hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 enum CachedIcon {
@@ -112,33 +179,53 @@ struct SelfTestState {
     phase_start: Instant,
 }
 
-fn get_work_area_logical(ppp: f32) -> Rect {
-    let mut rc = RECT::default();
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut rc as *mut RECT as *mut std::ffi::c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok()
-    };
-    if ok && rc.right > rc.left && rc.bottom > rc.top {
-        Rect::from_min_max(
-            Pos2::new(rc.left as f32 / ppp, rc.top as f32 / ppp),
-            Pos2::new(rc.right as f32 / ppp, rc.bottom as f32 / ppp),
-        )
-    } else {
-        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32 / ppp;
-        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32 / ppp;
-        Rect::from_min_size(Pos2::ZERO, Vec2::new(w.max(640.0), h.max(480.0)))
-    }
-}
+const SLOT_W_CPU: f32 = 52.0;
+const SLOT_W_TEMP: f32 = 56.0;
+const SLOT_W_GHZ: f32 = 66.0;
+const SLOT_W_RAM: f32 = 58.0;
+const SLOT_W_GPU: f32 = 68.0;
+const SLOT_W_NET: f32 = 104.0;
+const SLOT_W_BAT: f32 = 54.0;
 
-fn collapsed_size(edge: DockEdge) -> Vec2 {
+fn collapsed_size(edge: DockEdge, metrics: &PillMetrics, has_battery: bool) -> Vec2 {
+    let m = effective_pill_metrics(metrics, has_battery);
     match edge {
-        DockEdge::Top | DockEdge::Bottom => Vec2::new(HORIZ_PILL_W, HORIZ_PILL_H),
-        DockEdge::Left | DockEdge::Right => Vec2::new(VERT_PILL_W, VERT_PILL_H),
+        DockEdge::Top | DockEdge::Bottom => {
+            let mut w = 32.0 + 12.0; // left status dot + right padding
+            if m.cpu_percent {
+                w += SLOT_W_CPU;
+            }
+            if m.temp_c {
+                w += SLOT_W_TEMP;
+            }
+            if m.cpu_ghz {
+                w += SLOT_W_GHZ;
+            }
+            if m.ram {
+                w += SLOT_W_RAM;
+            }
+            if m.gpu_percent {
+                w += SLOT_W_GPU;
+            }
+            if m.net {
+                w += SLOT_W_NET;
+            }
+            if m.battery {
+                w += SLOT_W_BAT;
+            }
+            Vec2::new(w.max(88.0), HORIZ_PILL_H)
+        }
+        DockEdge::Left | DockEdge::Right => {
+            let cells = usize::from(m.cpu_percent)
+                + usize::from(m.temp_c)
+                + usize::from(m.cpu_ghz)
+                + usize::from(m.ram)
+                + usize::from(m.gpu_percent)
+                + if m.net { 2 } else { 0 }
+                + usize::from(m.battery);
+            let h = 29.0 + (cells.max(1) as f32) * 33.0 + 7.0;
+            Vec2::new(VERT_PILL_W, h)
+        }
     }
 }
 
@@ -156,7 +243,6 @@ fn compact_dock_window_rect(
     // Windows enforces a minimum top-level window width (~136px via SM_CXMINTRACK).
     // Respecting that floor here keeps `win_rect` strictly synchronized with the real HWND
     // so narrow vertical Right-docked pills sit pixel-flush against the right screen edge!
-    const MIN_WIN_W: f32 = 144.0;
     let slot = docked_slot_rect(work, edge, ratio, content_sz);
     let (w, h) = if margin <= 0.5 {
         (content_sz.x.max(MIN_WIN_W), content_sz.y)
@@ -210,19 +296,23 @@ fn quick_launch_rows(shortcut_count: usize) -> usize {
 fn compute_expanded_height(
     show_settings: bool,
     custom_theme: bool,
+    has_gpu: bool,
     has_battery: bool,
     shortcut_count: usize,
 ) -> f32 {
     let header_h = 28.0 + 12.0;
     if show_settings {
         let theme_h = if custom_theme { 196.0 } else { 96.0 };
+        let pill_h = 98.0;
         let physics_h = 72.0;
-        let guides_h = 142.0;
-        let sys_h = 104.0;
+        let guides_h = 176.0;
+        let sys_h = 136.0;
         let footer_h = 38.0;
         WIN_PAD * 2.0
             + header_h
             + theme_h
+            + CARD_GAP
+            + pill_h
             + CARD_GAP
             + physics_h
             + CARD_GAP
@@ -234,7 +324,8 @@ fn compute_expanded_height(
     } else {
         let hero_h = 94.0;
         let chart_h = 114.0;
-        let bars_h = if has_battery { 164.0 } else { 130.0 };
+        let bars_h =
+            130.0 + if has_gpu { 34.0 } else { 0.0 } + if has_battery { 34.0 } else { 0.0 };
         let ql_rows = quick_launch_rows(shortcut_count);
         let ql_h =
             CARD_PAD * 2.0 + 18.0 + (ql_rows as f32) * QL_TILE_SIZE + ((ql_rows - 1) as f32) * 8.0;
@@ -371,6 +462,10 @@ fn synthetic_demo_telemetry() -> telemetry::TelemetryState {
                 percent: 86,
                 charging: true,
             }),
+            gpu_percent: Some(34.0),
+            gpu_vram_used_mb: Some(2457.6),
+            gpu_vram_shared_mb: Some(512.0),
+            gpu_temp_c: Some(58.0),
         },
         cpu_history: history,
     }
@@ -448,10 +543,12 @@ fn main() -> eframe::Result<()> {
         args.iter().any(|a| a == "--perf") || std::env::var_os("NOTCH_PERF").is_some();
     let perf_scenario = std::env::var("NOTCH_PERF_SCENARIO").ok();
 
-    let work = get_work_area_logical(1.0);
+    let monitors = enumerate_monitors();
+    let init_mon = resolve_monitor(&monitors, cfg.monitor_id.as_deref());
+    let work = init_mon.work_rect_for_ppp(1.0);
     // Start directly as the exact-size pill (0 transparent margin)
     // so resting CPU is <0.3% and the watcher thread blocks on a Condvar with zero polling.
-    let init_col = collapsed_size(cfg.dock_edge);
+    let init_col = collapsed_size(cfg.dock_edge, &cfg.pill_metrics, false);
     let init_win = compact_dock_window_rect(work, cfg.dock_edge, cfg.dock_ratio, init_col, 0.0);
     let viewport = egui::ViewportBuilder::default()
         .with_title("NOTCHelemetry")
@@ -645,15 +742,20 @@ fn snap_rect(r: Rect, ppp: f32) -> Rect {
     )
 }
 
-fn get_cursor_logical(ppp: f32) -> Option<Pos2> {
+fn get_cursor_physical() -> Option<(i32, i32)> {
     unsafe {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {
-            Some(Pos2::new(pt.x as f32 / ppp, pt.y as f32 / ppp))
+            Some((pt.x, pt.y))
         } else {
             None
         }
     }
+}
+
+fn get_cursor_logical(ppp: f32) -> Option<Pos2> {
+    let (x, y) = get_cursor_physical()?;
+    Some(Pos2::new(x as f32 / ppp, y as f32 / ppp))
 }
 
 fn first_letter(name: &str) -> String {
@@ -685,7 +787,7 @@ fn dashboard_alpha_for_t(t: f32) -> f32 {
 #[derive(Default)]
 struct PillGalleyCache {
     key: String,
-    horiz_pairs: Vec<(Arc<Galley>, Option<Arc<Galley>>)>,
+    horiz_pairs: Vec<(Arc<Galley>, Option<Arc<Galley>>, f32)>,
     vert_pairs: Vec<(Arc<Galley>, Arc<Galley>)>,
 }
 
@@ -751,12 +853,18 @@ struct NotchApp {
     was_hovered: bool,
     active_snap: Option<MagneticSnap>,
     prev_dock_before_drag: (DockEdge, f32),
+    prev_monitor_before_drag: String,
     prev_snapped_center: bool,
     drag_guide_alpha: f32,
     drag_ghost_rect: Option<Rect>,
     cursor_outside_work: Option<Pos2>,
     last_drag_readout: String,
     last_pill_click: Option<Instant>,
+    monitors: Vec<MonitorInfo>,
+    active_monitor_id: String,
+    last_ppp: f32,
+    display_watcher: DisplayChangeWatcher,
+    hidden_for_fullscreen: bool,
     last_work_rect: Rect,
     last_work_check: Instant,
     win_rect: Rect,
@@ -819,8 +927,10 @@ impl NotchApp {
         demo_fixed: bool,
         capture_scenario: Option<String>,
     ) -> Self {
-        let work = get_work_area_logical(1.0);
-        let col_sz = collapsed_size(cfg.dock_edge);
+        let monitors = enumerate_monitors();
+        let init_mon = resolve_monitor(&monitors, cfg.monitor_id.as_deref()).clone();
+        let work = init_mon.work_rect_for_ppp(1.0);
+        let col_sz = collapsed_size(cfg.dock_edge, &cfg.pill_metrics, false);
         let init_win = compact_dock_window_rect(work, cfg.dock_edge, cfg.dock_ratio, col_sz, 0.0);
         let init_slot = docked_slot_rect(work, cfg.dock_edge, cfg.dock_ratio, col_sz);
         let init_screen_hit = init_slot.expand(6.0);
@@ -841,6 +951,9 @@ impl NotchApp {
                 stop: false,
                 last_pill_key: 0,
                 perf_mode: perf_enabled,
+                pill_metrics: cfg.pill_metrics,
+                auto_hide_fullscreen: cfg.auto_hide_fullscreen,
+                fullscreen_active: false,
             }),
             Condvar::new(),
         ));
@@ -848,14 +961,27 @@ impl NotchApp {
         let wake_ctx = ctx.clone();
         let telem_shared = shared.clone();
         let telemetry = TelemetryService::spawn(move |snap| {
-            let new_key = pill_readout_key(snap);
             let mut should_wake = true;
             if let Ok(mut st) = telem_shared.0.lock() {
-                if st.is_open || st.dragging {
+                // Lightweight 1 Hz fullscreen check (~2us) on the existing telemetry thread
+                if st.auto_hide_fullscreen && !st.dragging && !st.in_settings {
+                    let fs = is_fullscreen_active();
+                    if fs != st.fullscreen_active {
+                        st.fullscreen_active = fs;
+                        st.last_pill_key = pill_readout_key(snap, &st.pill_metrics);
+                        drop(st);
+                        wake_ctx.request_repaint();
+                        return;
+                    }
+                }
+                if st.fullscreen_active {
+                    should_wake = st.perf_mode;
+                } else if st.is_open || st.dragging {
                     should_wake = true;
                 } else {
-                    // When collapsed, wake UI ONLY if the visible pill readout actually changed
+                    // When collapsed, wake UI ONLY if an enabled pill metric actually changed
                     // (or in --perf mode once per second so the perf logger ticks cleanly).
+                    let new_key = pill_readout_key(snap, &st.pill_metrics);
                     if new_key != st.last_pill_key {
                         st.last_pill_key = new_key;
                         should_wake = true;
@@ -875,8 +1001,13 @@ impl NotchApp {
         };
         let cached_telem_version = telemetry.version.load(Ordering::Relaxed);
         if let Ok(mut st) = shared.0.lock() {
-            st.last_pill_key = pill_readout_key(&initial_state.latest);
+            st.last_pill_key = pill_readout_key(&initial_state.latest, &cfg.pill_metrics);
         }
+
+        let dw_ctx = ctx.clone();
+        let display_watcher = DisplayChangeWatcher::spawn(move || {
+            dw_ctx.request_repaint();
+        });
 
         let icon_ctx = ctx.clone();
         let icon_loader = IconLoader::spawn(move || {
@@ -1013,12 +1144,18 @@ impl NotchApp {
             was_hovered: false,
             active_snap: None,
             prev_dock_before_drag,
+            prev_monitor_before_drag: init_mon.id.clone(),
             prev_snapped_center: false,
             drag_guide_alpha: 0.0,
             drag_ghost_rect: None,
             cursor_outside_work: None,
             last_drag_readout: String::new(),
             last_pill_click: None,
+            monitors,
+            active_monitor_id: init_mon.id,
+            last_ppp: 1.0,
+            display_watcher,
+            hidden_for_fullscreen: false,
             last_work_rect: work,
             last_work_check: now - Duration::from_secs(5),
             win_rect: init_win,
@@ -1060,13 +1197,65 @@ impl NotchApp {
         self.shared.1.notify_one();
     }
 
-    fn reset_position_to_top_center(&mut self, ctx: &egui::Context, work: Rect) {
+    fn current_collapsed_size(&self, edge: DockEdge) -> Vec2 {
+        collapsed_size(
+            edge,
+            &self.cfg.pill_metrics,
+            self.cached_telemetry.latest.battery.is_some(),
+        )
+    }
+
+    fn active_monitor(&self) -> &MonitorInfo {
+        resolve_monitor(&self.monitors, Some(&self.active_monitor_id))
+    }
+
+    fn move_to_monitor(&mut self, ctx: &egui::Context, mon_id: String, is_primary: bool) {
+        self.monitors = enumerate_monitors();
+        let target_mon = resolve_monitor(&self.monitors, Some(&mon_id)).clone();
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let work = target_mon.work_rect_for_ppp(ppp);
+        self.active_monitor_id = target_mon.id.clone();
+        self.cfg.monitor_id = if is_primary || target_mon.is_primary {
+            None
+        } else {
+            Some(target_mon.id)
+        };
+        self.last_work_rect = work;
+        save_config(&self.cfg);
+
+        let sz = if self.target_open {
+            self.current_expanded_size()
+        } else {
+            self.current_collapsed_size(self.cfg.dock_edge)
+        };
+        let slot = docked_slot_rect(work, self.cfg.dock_edge, self.cfg.dock_ratio, sz);
+        let margin = if self.target_open { 44.0 } else { 0.0 };
+        let need_win =
+            compact_dock_window_rect(work, self.cfg.dock_edge, self.cfg.dock_ratio, sz, margin);
+        self.apply_window_rect(ctx, need_win);
+        self.pos_spring.snap_to(slot.center());
+        self.w_spring.snap_to(sz.x);
+        self.h_spring.snap_to(sz.y);
+        self.compact_shrink_at = None;
+        ctx.request_repaint();
+    }
+
+    fn reset_position_to_top_center(&mut self, ctx: &egui::Context, _work: Rect) {
+        self.monitors = enumerate_monitors();
+        let primary = primary_monitor(&self.monitors).clone();
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let work = primary.work_rect_for_ppp(ppp);
+        let changing_monitor = self.active_monitor_id != primary.id;
+
         self.dragging_free = false;
         self.drag_pending_after_collapse = false;
         self.active_snap = None;
         self.cursor_outside_work = None;
+        self.active_monitor_id = primary.id;
+        self.cfg.monitor_id = None;
         self.cfg.dock_edge = DockEdge::Top;
         self.cfg.dock_ratio = 0.5;
+        self.last_work_rect = work;
         save_config(&self.cfg);
 
         if self.target_open {
@@ -1074,23 +1263,35 @@ impl NotchApp {
             let slot = docked_slot_rect(work, DockEdge::Top, 0.5, exp_sz);
             let need_win = compact_dock_window_rect(work, DockEdge::Top, 0.5, exp_sz, 44.0);
             self.apply_window_rect(ctx, need_win);
-            self.pos_spring.set_params_ratio(220.0, 0.56);
-            self.pos_spring.set_target(slot.center());
+            if changing_monitor {
+                self.pos_spring.snap_to(slot.center());
+            } else {
+                self.pos_spring.set_params_ratio(220.0, 0.56);
+                self.pos_spring.set_target(slot.center());
+            }
             self.w_spring.target = exp_sz.x;
             self.h_spring.target = exp_sz.y;
         } else {
-            // Expand to full work area for smooth glide across screen to Top-center!
-            self.apply_window_rect(ctx, work);
-            let col_sz = collapsed_size(DockEdge::Top);
+            let col_sz = self.current_collapsed_size(DockEdge::Top);
             let slot = docked_slot_rect(work, DockEdge::Top, 0.5, col_sz);
-            self.pos_spring.set_params_ratio(220.0, 0.54);
-            self.w_spring.set_params_ratio(260.0, 0.56);
-            self.h_spring.set_params_ratio(260.0, 0.56);
-            self.pos_spring.set_target(slot.center());
-            self.w_spring.target = col_sz.x;
-            self.h_spring.target = col_sz.y;
+            if changing_monitor {
+                let need_win = compact_dock_window_rect(work, DockEdge::Top, 0.5, col_sz, 0.0);
+                self.apply_window_rect(ctx, need_win);
+                self.pos_spring.snap_to(slot.center());
+                self.w_spring.snap_to(col_sz.x);
+                self.h_spring.snap_to(col_sz.y);
+            } else {
+                // Expand to full work area for smooth glide across screen to Top-center!
+                self.apply_window_rect(ctx, work);
+                self.pos_spring.set_params_ratio(220.0, 0.54);
+                self.w_spring.set_params_ratio(260.0, 0.56);
+                self.h_spring.set_params_ratio(260.0, 0.56);
+                self.pos_spring.set_target(slot.center());
+                self.w_spring.target = col_sz.x;
+                self.h_spring.target = col_sz.y;
+                self.landing_pending = true;
+            }
             self.r_spring.target = 16.0;
-            self.landing_pending = true;
             self.compact_shrink_at = None;
         }
         if self.cfg.physics_enabled {
@@ -1102,13 +1303,21 @@ impl NotchApp {
     }
 
     fn current_expanded_size(&self) -> Vec2 {
-        let has_bat = self.cached_telemetry.latest.battery.is_some();
-        let h = compute_expanded_height(
+        let s = &self.cached_telemetry.latest;
+        let has_bat = s.battery.is_some();
+        let has_gpu =
+            s.gpu_percent.is_some() || s.gpu_vram_used_mb.is_some() || s.gpu_temp_c.is_some();
+        let mut h = compute_expanded_height(
             self.show_settings,
             self.cfg.theme_mode == ThemeMode::Custom,
+            has_gpu,
             has_bat,
             self.cfg.shortcuts.len(),
         );
+        if self.show_settings {
+            let max_h = (self.last_work_rect.height() - 16.0).max(360.0);
+            h = h.min(max_h);
+        }
         Vec2::new(EXPANDED_W, h)
     }
 
@@ -1179,7 +1388,7 @@ impl NotchApp {
         self.target_open = false;
         self.pinned_open = false;
 
-        let col_sz = collapsed_size(self.cfg.dock_edge);
+        let col_sz = self.current_collapsed_size(self.cfg.dock_edge);
         let slot = docked_slot_rect(work, self.cfg.dock_edge, self.cfg.dock_ratio, col_sz);
 
         if !self.win_anim_enabled {
@@ -1276,29 +1485,51 @@ impl NotchApp {
     /// - Compact expanded bounds while open/animating (zero resize during close!)
     /// - Exact pill bounds while resting collapsed (0 margin when IdleMotion::Off -> Condvar-sleeping watcher!)
     fn sync_overlay_window(&mut self, ctx: &egui::Context, ppp: f32, now: Instant) -> Rect {
-        let mut work = self.last_work_rect;
-        if now.duration_since(self.last_work_check) >= Duration::from_secs(3) {
+        let display_changed = self.display_watcher.take_changed();
+        let ppp_changed = (ppp - self.last_ppp).abs() > 0.01;
+        let periodic = now.duration_since(self.last_work_check) >= Duration::from_secs(3);
+
+        if display_changed || ppp_changed || periodic {
             self.last_work_check = now;
-            work = get_work_area_logical(ppp);
+            self.last_ppp = ppp;
+            self.monitors = enumerate_monitors();
+            if !self.dragging_free {
+                let desired_id = self.cfg.monitor_id.as_deref();
+                let resolved = resolve_monitor(&self.monitors, desired_id);
+                if resolved.id != self.active_monitor_id {
+                    self.active_monitor_id = resolved.id.clone();
+                }
+            }
         }
+
+        let work = self.active_monitor().work_rect_for_ppp(ppp);
         let work_changed = (self.last_work_rect.left() - work.left()).abs() > 1.0
             || (self.last_work_rect.top() - work.top()).abs() > 1.0
             || (self.last_work_rect.width() - work.width()).abs() > 1.0
             || (self.last_work_rect.height() - work.height()).abs() > 1.0;
 
-        if work_changed {
+        if work_changed || ppp_changed || display_changed {
             self.last_work_rect = work;
-            let sz = if self.target_open {
-                self.current_expanded_size()
-            } else {
-                collapsed_size(self.cfg.dock_edge)
-            };
-            let slot = docked_slot_rect(work, self.cfg.dock_edge, self.cfg.dock_ratio, sz);
-            if self.start_instant.elapsed() < Duration::from_millis(250) {
-                self.pos_spring.snap_to(slot.center());
-            } else {
-                self.pos_spring.set_target(slot.center());
+            if !self.dragging_free {
+                let sz = if self.target_open {
+                    self.current_expanded_size()
+                } else {
+                    self.current_collapsed_size(self.cfg.dock_edge)
+                };
+                let slot = docked_slot_rect(work, self.cfg.dock_edge, self.cfg.dock_ratio, sz);
+                if ppp_changed
+                    || display_changed
+                    || self.start_instant.elapsed() < Duration::from_millis(250)
+                {
+                    self.pos_spring.snap_to(slot.center());
+                } else {
+                    self.pos_spring.set_target(slot.center());
+                }
             }
+        }
+
+        if self.hidden_for_fullscreen {
+            return work;
         }
 
         let desired_win = if self.dragging_free
@@ -1313,7 +1544,7 @@ impl NotchApp {
             let shrink_ready = self.compact_shrink_at.map(|t| now >= t).unwrap_or(true);
             if shrink_ready {
                 self.compact_shrink_at = None;
-                let col_sz = collapsed_size(self.cfg.dock_edge);
+                let col_sz = self.current_collapsed_size(self.cfg.dock_edge);
                 compact_dock_window_rect(work, self.cfg.dock_edge, self.cfg.dock_ratio, col_sz, 0.0)
             } else {
                 self.win_rect
@@ -1423,7 +1654,7 @@ impl eframe::App for NotchApp {
         };
 
         let ppp = ctx.pixels_per_point().max(1.0);
-        let work = self.sync_overlay_window(ctx, ppp, now);
+        let mut work = self.sync_overlay_window(ctx, ppp, now);
 
         // Automated acceptance self-test (only when NOTCH_ANIM_SELFTEST=1)
         if let Some(mut st) = self.selftest.take() {
@@ -1485,17 +1716,55 @@ impl eframe::App for NotchApp {
             self.selftest = Some(st);
         }
 
-        // Pull watcher state (outside-click dismiss & click-through flag)
+        // Pull watcher state (outside-click dismiss, click-through flag, fullscreen state)
         let mut desired_passthrough = self.passthrough_applied;
         let mut trigger_dismiss = false;
+        let mut fullscreen_active = false;
         if let Ok(mut st) = self.shared.0.lock() {
             desired_passthrough = st.want_passthrough;
+            fullscreen_active = st.fullscreen_active;
             if st.dismiss_requested {
                 st.dismiss_requested = false;
                 if !self.pinned_open && !self.show_settings && !self.dialog_open {
                     trigger_dismiss = true;
                 }
             }
+        }
+        let want_hidden = self.cfg.auto_hide_fullscreen
+            && fullscreen_active
+            && !self.dragging_free
+            && !self.show_settings
+            && !self.dialog_open
+            && self.capture_scenario.is_none();
+        if want_hidden != self.hidden_for_fullscreen {
+            self.hidden_for_fullscreen = want_hidden;
+            if want_hidden {
+                if self.target_open {
+                    self.target_open = false;
+                    self.pinned_open = false;
+                    let col_sz = self.current_collapsed_size(self.cfg.dock_edge);
+                    let slot =
+                        docked_slot_rect(work, self.cfg.dock_edge, self.cfg.dock_ratio, col_sz);
+                    self.w_spring.snap_to(col_sz.x);
+                    self.h_spring.snap_to(col_sz.y);
+                    self.pos_spring.snap_to(slot.center());
+                    self.open_spring.snap_to(0.0);
+                    self.r_spring.snap_to(16.0);
+                }
+                self.anim_active.store(false, Ordering::Relaxed);
+                self.perf.vp_cmds += 1;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                return;
+            } else {
+                self.perf.vp_cmds += 2;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                work = self.sync_overlay_window(ctx, ppp, now);
+                ctx.request_repaint();
+            }
+        } else if self.hidden_for_fullscreen {
+            self.anim_active.store(false, Ordering::Relaxed);
+            return;
         }
         if trigger_dismiss {
             self.request_close(ctx, work, "outside_click");
@@ -1513,10 +1782,10 @@ impl eframe::App for NotchApp {
 
         let snap = self.cached_telemetry.latest.clone();
         let pal = Palette::from_config(&self.cfg);
-        let horiz_pill = Vec2::new(HORIZ_PILL_W, HORIZ_PILL_H);
-        let vert_pill = Vec2::new(VERT_PILL_W, VERT_PILL_H);
+        let horiz_pill = self.current_collapsed_size(DockEdge::Top);
+        let vert_pill = self.current_collapsed_size(DockEdge::Left);
 
-        // Keep expanded target height synchronized if Settings / Custom / Battery / QL rows change while open
+        // Keep target size synchronized if Settings / Custom / GPU / Battery / QL / Pill metrics change
         if self.target_open && !self.dragging_free {
             let exp_sz = self.current_expanded_size();
             let slot = docked_slot_rect(work, self.cfg.dock_edge, self.cfg.dock_ratio, exp_sz);
@@ -1526,6 +1795,24 @@ impl eframe::App for NotchApp {
                 self.w_spring.target = exp_sz.x;
                 self.h_spring.target = exp_sz.y;
                 self.pos_spring.set_target(slot.center());
+            }
+        } else if !self.target_open && !self.dragging_free && !self.landing_pending {
+            let col_sz = self.current_collapsed_size(self.cfg.dock_edge);
+            let slot = docked_slot_rect(work, self.cfg.dock_edge, self.cfg.dock_ratio, col_sz);
+            if (self.h_spring.target - col_sz.y).abs() > 0.5
+                || (self.w_spring.target - col_sz.x).abs() > 0.5
+            {
+                self.w_spring.target = col_sz.x;
+                self.h_spring.target = col_sz.y;
+                self.pos_spring.set_target(slot.center());
+                let need_win = compact_dock_window_rect(
+                    work,
+                    self.cfg.dock_edge,
+                    self.cfg.dock_ratio,
+                    col_sz,
+                    0.0,
+                );
+                self.apply_window_rect(ctx, need_win);
             }
         }
 
@@ -1539,6 +1826,8 @@ impl eframe::App for NotchApp {
                 self.drag_pending_after_collapse = false;
                 self.dragging_free = true;
                 self.prev_dock_before_drag = (self.cfg.dock_edge, self.cfg.dock_ratio);
+                self.prev_monitor_before_drag = self.active_monitor_id.clone();
+                self.monitors = enumerate_monitors();
                 self.prev_snapped_center = false;
                 self.drag_ghost_rect = None;
                 self.cursor_outside_work = None;
@@ -1565,17 +1854,35 @@ impl eframe::App for NotchApp {
                 || unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
 
             if esc_pressed {
-                // Cancel drag and spring back to previous dock with a small "cancelled" shake!
+                // Cancel drag and spring back to previous dock & monitor with a small "cancelled" shake!
                 self.dragging_free = false;
                 self.active_snap = None;
                 self.prev_snapped_center = false;
                 self.cursor_outside_work = None;
                 let (prev_edge, prev_ratio) = self.prev_dock_before_drag;
+                let changed_mon = self.active_monitor_id != self.prev_monitor_before_drag;
+                self.active_monitor_id = self.prev_monitor_before_drag.clone();
+                work = self.active_monitor().work_rect_for_ppp(ppp);
+                self.last_work_rect = work;
                 self.cfg.dock_edge = prev_edge;
                 self.cfg.dock_ratio = prev_ratio;
-                let dest_rect =
-                    docked_slot_rect(work, prev_edge, prev_ratio, collapsed_size(prev_edge));
-                if self.cfg.physics_enabled {
+                let dest_rect = docked_slot_rect(
+                    work,
+                    prev_edge,
+                    prev_ratio,
+                    self.current_collapsed_size(prev_edge),
+                );
+                if changed_mon {
+                    let need_win = compact_dock_window_rect(
+                        work,
+                        prev_edge,
+                        prev_ratio,
+                        dest_rect.size(),
+                        0.0,
+                    );
+                    self.apply_window_rect(ctx, need_win);
+                    self.pos_spring.snap_to(dest_rect.center());
+                } else if self.cfg.physics_enabled {
                     self.pos_spring.set_params_ratio(230.0, 0.50);
                     self.w_spring.set_params_ratio(260.0, 0.56);
                     self.h_spring.set_params_ratio(260.0, 0.56);
@@ -1617,7 +1924,24 @@ impl eframe::App for NotchApp {
                         inv * inv * p0.y + 2.0 * inv * s * p1.y + s * s * p2.y,
                     ))
                 } else {
-                    get_cursor_logical(ppp)
+                    // Seamlessly switch active monitor when cursor crosses into another display
+                    if let Some((px, py)) = get_cursor_physical() {
+                        if let Some(m_idx) = monitor_containing_point_px(&self.monitors, px, py) {
+                            let new_id = self.monitors[m_idx].id.clone();
+                            if new_id != self.active_monitor_id {
+                                self.active_monitor_id = new_id;
+                                work = self.monitors[m_idx].work_rect_for_ppp(ppp);
+                                self.last_work_rect = work;
+                                self.active_snap = None;
+                                self.drag_ghost_rect = None;
+                                self.prev_snapped_center = false;
+                                self.apply_window_rect(ctx, work);
+                            }
+                        }
+                        Some(Pos2::new(px as f32 / ppp, py as f32 / ppp))
+                    } else {
+                        None
+                    }
                 };
                 if let Some(screen_cur) = maybe_cur {
                     // Track if cursor leaves the primary work area (second monitor / past edge)
@@ -1689,12 +2013,20 @@ impl eframe::App for NotchApp {
                         )
                     } else {
                         self.drag_ghost_rect = None;
-                        let col = collapsed_size(self.cfg.dock_edge);
+                        let col = self.current_collapsed_size(self.cfg.dock_edge);
                         let clamped = clamp_blob_in_work_area(raw_target, col, work);
                         (clamped, col)
                     };
 
                     // Update live position readout string (tabular monospace)
+                    let mon_prefix = if self.monitors.len() > 1 {
+                        format!(
+                            "D{} · ",
+                            self.active_monitor().short_label.trim_end_matches('*')
+                        )
+                    } else {
+                        String::new()
+                    };
                     let (_, _, _, nearest_dist, _) =
                         nearest_edge_slot(pull_target, work, horiz_pill, vert_pill);
                     self.last_drag_readout = if let Some(ms) = snap_opt {
@@ -1705,17 +2037,21 @@ impl eframe::App for NotchApp {
                             DockEdge::Right => "Right",
                         };
                         if ms.snapped_center {
-                            format!("{} · center · {:>3.0}px", edge_name, ms.distance)
+                            format!(
+                                "{}{} · center · {:>3.0}px",
+                                mon_prefix, edge_name, ms.distance
+                            )
                         } else {
                             format!(
-                                "{} · {:>2.0}% · {:>3.0}px",
+                                "{}{} · {:>2.0}% · {:>3.0}px",
+                                mon_prefix,
                                 edge_name,
                                 ms.ratio * 100.0,
                                 ms.distance
                             )
                         }
                     } else {
-                        format!("Free · {:>3.0}px", nearest_dist)
+                        format!("{}Free · {:>3.0}px", mon_prefix, nearest_dist)
                     };
 
                     self.pos_spring.set_params_ratio(285.0, 0.62);
@@ -1738,7 +2074,7 @@ impl eframe::App for NotchApp {
                     let (e, r, _, _, gr) = nearest_edge_slot(cur_c, work, horiz_pill, vert_pill);
                     (e, r, gr)
                 } else {
-                    let sz = collapsed_size(self.cfg.dock_edge);
+                    let sz = self.current_collapsed_size(self.cfg.dock_edge);
                     (
                         self.cfg.dock_edge,
                         self.cfg.dock_ratio,
@@ -1749,6 +2085,12 @@ impl eframe::App for NotchApp {
                 self.active_snap = None;
                 self.cfg.dock_edge = dest_edge;
                 self.cfg.dock_ratio = dest_ratio;
+                let active_mon = self.active_monitor();
+                self.cfg.monitor_id = if active_mon.is_primary {
+                    None
+                } else {
+                    Some(active_mon.id.clone())
+                };
                 save_config(&self.cfg);
 
                 if !self.win_anim_enabled {
@@ -1903,7 +2245,7 @@ impl eframe::App for NotchApp {
                 work,
                 self.cfg.dock_edge,
                 self.cfg.dock_ratio,
-                collapsed_size(self.cfg.dock_edge),
+                self.current_collapsed_size(self.cfg.dock_edge),
                 0.0,
             );
             let needs_shrink = (self.win_rect.width() - target_col_win.width()).abs() > 1.0
@@ -2117,7 +2459,7 @@ impl eframe::App for NotchApp {
                     .active_snap
                     .map(|s| s.edge)
                     .unwrap_or(self.cfg.dock_edge);
-                let col_sz = collapsed_size(active_edge);
+                let col_sz = self.current_collapsed_size(active_edge);
                 let fixed_pill_rect = if self.dragging_free || self.landing_pending {
                     Rect::from_center_size(blob_rect.center(), col_sz)
                 } else {
@@ -2193,6 +2535,8 @@ impl eframe::App for NotchApp {
                                 self.dragging_free = true;
                                 self.prev_dock_before_drag =
                                     (self.cfg.dock_edge, self.cfg.dock_ratio);
+                                self.prev_monitor_before_drag = self.active_monitor_id.clone();
+                                self.monitors = enumerate_monitors();
                                 self.prev_snapped_center = false;
                                 self.drag_ghost_rect = None;
                                 self.cursor_outside_work = None;
@@ -2239,6 +2583,7 @@ impl eframe::App for NotchApp {
                         fixed_pill_rect,
                         active_edge,
                         &snap,
+                        &self.cfg.pill_metrics,
                         dot_color,
                         &pal,
                         pill_alpha,
@@ -2389,6 +2734,7 @@ impl eframe::App for NotchApp {
                             if self.show_settings {
                                 self.startup_enabled = is_startup_enabled();
                                 self.desktop_icon_enabled = is_desktop_shortcut_present();
+                                self.monitors = enumerate_monitors();
                             }
                             if self.cfg.physics_enabled {
                                 self.blob
@@ -2847,10 +3193,12 @@ fn draw_collapsed_pill_cached(
     rect: Rect,
     edge: DockEdge,
     snap: &telemetry::TelemetrySnapshot,
+    metrics: &PillMetrics,
     dot_color: Color32,
     pal: &Palette,
     alpha: f32,
 ) {
+    let eff = effective_pill_metrics(metrics, snap.battery.is_some());
     let (_, temp_color) = temp_status(snap.temp_c, pal);
     let r_color = if snap.ram_percent >= 88.0 {
         pal.semantic_crit
@@ -2858,6 +3206,11 @@ fn draw_collapsed_pill_cached(
         pal.semantic_warn
     } else {
         pal.text_primary
+    };
+    let g_color = match snap.gpu_percent {
+        Some(g) if g >= 90.0 => pal.semantic_crit,
+        Some(g) if g >= 75.0 => pal.semantic_warn,
+        _ => pal.text_primary,
     };
 
     let cpu_str = format!("{:.0}", snap.cpu_percent);
@@ -2871,12 +3224,45 @@ fn draw_collapsed_pill_cached(
         ("—".to_owned(), "")
     };
     let ram_str = format!("{:.1}", snap.ram_used_gb);
+    let (gpu_val, gpu_unit) = match snap.gpu_percent {
+        Some(g) => (format!("{:.0}", g), "% GPU"),
+        None => ("—".to_owned(), "GPU"),
+    };
+    let rx_compact = format_rate_compact(snap.net_rx_bps);
+    let tx_compact = format_rate_compact(snap.net_tx_bps);
+    let net_horiz = format!("↓{} ↑{}", rx_compact, tx_compact);
+    let (bat_val, bat_unit, bat_col) = match snap.battery {
+        Some(ref b) => {
+            let col = if b.percent <= 15 && !b.charging {
+                pal.semantic_crit
+            } else if b.charging {
+                pal.semantic_ok
+            } else {
+                pal.text_primary
+            };
+            let unit = if b.charging { "%+" } else { "%B" };
+            (format!("{}", b.percent), unit, col)
+        }
+        None => ("—".to_owned(), "", pal.text_muted),
+    };
 
     let alpha_q = (alpha * 50.0).round() as i32;
     let is_horiz = matches!(edge, DockEdge::Top | DockEdge::Bottom);
     let key = format!(
-        "{}|{}|{}|{}|{}|{}|{:?}|{}",
-        is_horiz, cpu_str, t_val, f_val, ram_str, alpha_q, pal.text_primary, pal.is_dark
+        "{}|{:?}|{}|{}|{}|{}|{}|{}|{}{}|{}|{:?}|{}",
+        is_horiz,
+        eff,
+        cpu_str,
+        t_val,
+        f_val,
+        ram_str,
+        gpu_val,
+        net_horiz,
+        bat_val,
+        bat_unit,
+        alpha_q,
+        pal.text_primary,
+        pal.is_dark
     );
 
     if cache.key != key {
@@ -2891,28 +3277,44 @@ fn draw_collapsed_pill_cached(
         };
 
         if is_horiz {
-            let items: [(&str, &str, Color32); 4] = [
-                (&cpu_str, "%", pal.text_primary),
-                (&t_val, t_unit, t_col),
-                (&f_val, f_unit, pal.text_secondary),
-                (&ram_str, "GB", r_color),
-            ];
-            for (v, u, col) in items {
+            let mut items: Vec<(&str, &str, Color32, f32)> = Vec::new();
+            if eff.cpu_percent {
+                items.push((&cpu_str, "%", pal.text_primary, SLOT_W_CPU));
+            }
+            if eff.temp_c {
+                items.push((&t_val, t_unit, t_col, SLOT_W_TEMP));
+            }
+            if eff.cpu_ghz {
+                items.push((&f_val, f_unit, pal.text_secondary, SLOT_W_GHZ));
+            }
+            if eff.ram {
+                items.push((&ram_str, "GB", r_color, SLOT_W_RAM));
+            }
+            if eff.gpu_percent {
+                items.push((&gpu_val, gpu_unit, g_color, SLOT_W_GPU));
+            }
+            if eff.net {
+                items.push((&net_horiz, "", pal.text_secondary, SLOT_W_NET));
+            }
+            if eff.battery {
+                items.push((&bat_val, bat_unit, bat_col, SLOT_W_BAT));
+            }
+            for (v, u, col, slot_w) in items {
                 let vg = painter.layout_no_wrap(
                     v.to_owned(),
-                    FontId::new(12.0, FontFamily::Monospace),
+                    FontId::new(11.5, FontFamily::Monospace),
                     with_alpha(col, alpha),
                 );
                 let ug = if !u.is_empty() {
                     Some(painter.layout_no_wrap(
                         u.to_owned(),
-                        FontId::new(10.0, FontFamily::Proportional),
+                        FontId::new(9.5, FontFamily::Proportional),
                         with_alpha(pal.text_muted, alpha),
                     ))
                 } else {
                     None
                 };
-                cache.horiz_pairs.push((vg, ug));
+                cache.horiz_pairs.push((vg, ug, slot_w));
             }
         } else {
             let temp_v = match snap.temp_c {
@@ -2924,12 +3326,33 @@ fn draw_collapsed_pill_cached(
             } else {
                 "—".to_owned()
             };
-            let cells: [(&str, String, Color32); 4] = [
-                ("CPU", format!("{}%", cpu_str), pal.text_primary),
-                ("TMP", temp_v, t_col),
-                ("CLK", freq_v, pal.text_secondary),
-                ("RAM", format!("{}G", ram_str), r_color),
-            ];
+            let gpu_v = match snap.gpu_percent {
+                Some(g) => format!("{:.0}%", g),
+                None => "—".to_owned(),
+            };
+            let mut cells: Vec<(&str, String, Color32)> = Vec::new();
+            if eff.cpu_percent {
+                cells.push(("CPU", format!("{}%", cpu_str), pal.text_primary));
+            }
+            if eff.temp_c {
+                cells.push(("TMP", temp_v, t_col));
+            }
+            if eff.cpu_ghz {
+                cells.push(("CLK", freq_v, pal.text_secondary));
+            }
+            if eff.ram {
+                cells.push(("RAM", format!("{}G", ram_str), r_color));
+            }
+            if eff.gpu_percent {
+                cells.push(("GPU", gpu_v, g_color));
+            }
+            if eff.net {
+                cells.push(("DN", rx_compact, pal.semantic_ok));
+                cells.push(("UP", tx_compact, pal.accent));
+            }
+            if eff.battery {
+                cells.push(("BAT", format!("{}%", bat_val), bat_col));
+            }
             for (lbl, val, col) in cells {
                 let lg = painter.layout_no_wrap(
                     lbl.to_owned(),
@@ -2938,7 +3361,7 @@ fn draw_collapsed_pill_cached(
                 );
                 let vg = painter.layout_no_wrap(
                     val,
-                    FontId::new(11.5, FontFamily::Monospace),
+                    FontId::new(11.0, FontFamily::Monospace),
                     with_alpha(col, alpha),
                 );
                 cache.vert_pairs.push((lg, vg));
@@ -2946,15 +3369,16 @@ fn draw_collapsed_pill_cached(
         }
     }
 
+    let pill_sz = collapsed_size(edge, metrics, snap.battery.is_some());
     if is_horiz {
         let cy = rect.center().y;
-        let left = rect.center().x - HORIZ_PILL_W * 0.5;
+        let left = rect.center().x - pill_sz.x * 0.5;
         let dot_pos = Pos2::new(left + 16.0, cy);
         painter.circle_filled(dot_pos, 6.0, with_alpha(dot_color, alpha * 0.18));
         painter.circle_filled(dot_pos, 3.0, with_alpha(dot_color, alpha));
 
-        let xs = [left + 32.0, left + 84.0, left + 140.0, left + 206.0];
-        for ((vg, ug), &x) in cache.horiz_pairs.iter().zip(xs.iter()) {
+        let mut x = left + 32.0;
+        for (vg, ug, slot_w) in &cache.horiz_pairs {
             let vw = vg.size().x;
             let vh = vg.size().y;
             painter.galley(
@@ -2970,10 +3394,11 @@ fn draw_collapsed_pill_cached(
                     Color32::TRANSPARENT,
                 );
             }
+            x += *slot_w;
         }
     } else {
         let cx = rect.center().x;
-        let top = rect.center().y - VERT_PILL_H * 0.5;
+        let top = rect.center().y - pill_sz.y * 0.5;
         let dot_pos = Pos2::new(cx, top + 14.0);
         painter.circle_filled(dot_pos, 6.0, with_alpha(dot_color, alpha * 0.18));
         painter.circle_filled(dot_pos, 3.0, with_alpha(dot_color, alpha));
@@ -3171,9 +3596,14 @@ impl NotchApp {
 
         ui.add_space(CARD_GAP);
 
-        // === 3. MEMORY / STORAGE / BATTERY / NETWORK & UPTIME ===
+        // === 3. GPU / MEMORY / STORAGE / BATTERY / NETWORK & UPTIME ===
         let (bars_a, bars_slide) = stag(0.36, 0.76);
-        let bars_h = if snap.battery.is_some() { 164.0 } else { 130.0 };
+        let has_gpu = snap.gpu_percent.is_some()
+            || snap.gpu_vram_used_mb.is_some()
+            || snap.gpu_temp_c.is_some();
+        let bars_h = 130.0
+            + if has_gpu { 34.0 } else { 0.0 }
+            + if snap.battery.is_some() { 34.0 } else { 0.0 };
         let (list_rect, _) = ui.allocate_exact_size(Vec2::new(width, bars_h), Sense::hover());
 
         if bars_a > 0.01 {
@@ -3182,6 +3612,43 @@ impl NotchApp {
 
             let row_w = list_rect.width() - CARD_PAD * 2.0;
             let mut y = list_rect.top() + CARD_PAD;
+
+            if has_gpu {
+                let gpu_pct = snap.gpu_percent.unwrap_or(0.0);
+                let gpu_frac = (gpu_pct / 100.0).clamp(0.0, 1.0);
+                let gpu_color = if gpu_pct >= 90.0 {
+                    pal.semantic_crit
+                } else if gpu_pct >= 75.0 {
+                    pal.semantic_warn
+                } else {
+                    pal.accent
+                };
+                let mut parts: Vec<String> = Vec::new();
+                match snap.gpu_percent {
+                    Some(g) => parts.push(format!("{:.0}%", g)),
+                    None => parts.push("—".to_owned()),
+                }
+                if let Some(ded) = snap.gpu_vram_used_mb {
+                    parts.push(format_vram_mb(ded));
+                } else if let Some(sh) = snap.gpu_vram_shared_mb {
+                    parts.push(format!("{} shared", format_vram_mb(sh)));
+                }
+                if let Some(gt) = snap.gpu_temp_c {
+                    parts.push(format!("{:.0}°C", gt));
+                }
+                draw_gradient_bar_row(
+                    ui.painter(),
+                    Pos2::new(list_rect.left() + CARD_PAD, y),
+                    row_w,
+                    "GPU",
+                    &parts.join(" · "),
+                    gpu_frac,
+                    gpu_color,
+                    pal,
+                    bars_a,
+                );
+                y += 34.0;
+            }
 
             draw_gradient_bar_row(
                 ui.painter(),
@@ -3497,6 +3964,24 @@ impl NotchApp {
         pal: &Palette,
         anim_t: f32,
     ) {
+        egui::ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .show(ui, |ui| {
+                self.render_settings_body(ui, ctx, width, work, pal, anim_t);
+            });
+    }
+
+    fn render_settings_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        width: f32,
+        work: Rect,
+        pal: &Palette,
+        anim_t: f32,
+    ) {
         let stag = |start: f32, end: f32| -> (f32, f32) {
             let a = smoothstep(start, end, anim_t);
             (a, (1.0 - a) * 6.0)
@@ -3648,6 +4133,101 @@ impl NotchApp {
 
         ui.add_space(CARD_GAP);
 
+        // === 1B. COLLAPSED PILL METRICS CARD ===
+        let (pm_a, pm_slide) = stag(0.25, 0.67);
+        let (pm_rect, _) = ui.allocate_exact_size(Vec2::new(width, 98.0), Sense::hover());
+
+        if pm_a > 0.01 {
+            let pm_rect = pm_rect.translate(Vec2::new(0.0, pm_slide));
+            draw_tonal_card(ui.painter(), pm_rect, pal, pm_a);
+
+            ui.painter().text(
+                Pos2::new(pm_rect.left() + CARD_PAD, pm_rect.top() + 12.0),
+                Align2::LEFT_TOP,
+                "COLLAPSED PILL",
+                FontId::new(10.5, font_semibold()),
+                with_alpha(pal.text_muted, pm_a),
+            );
+            ui.painter().text(
+                Pos2::new(pm_rect.right() - CARD_PAD, pm_rect.top() + 12.0),
+                Align2::RIGHT_TOP,
+                "Min 1 active",
+                FontId::new(10.0, FontFamily::Proportional),
+                with_alpha(pal.text_muted, pm_a * 0.8),
+            );
+
+            let inner_w = pm_rect.width() - CARD_PAD * 2.0;
+            let gap = 6.0;
+            let chip_h = 24.0;
+            let r1_w = (inner_w - gap * 3.0) / 4.0;
+            let r1_y = pm_rect.top() + 34.0;
+            let r2_y = pm_rect.top() + 64.0;
+            let has_bat = self.cached_telemetry.latest.battery.is_some();
+
+            let mut metrics_changed = false;
+            let row1: [(&str, &str, bool); 4] = [
+                ("CPU %", "pm_cpu", self.cfg.pill_metrics.cpu_percent),
+                ("Temp °C", "pm_tmp", self.cfg.pill_metrics.temp_c),
+                ("GHz", "pm_ghz", self.cfg.pill_metrics.cpu_ghz),
+                ("RAM", "pm_ram", self.cfg.pill_metrics.ram),
+            ];
+            for (i, (label, id, on)) in row1.into_iter().enumerate() {
+                let cr = Rect::from_min_size(
+                    Pos2::new(pm_rect.left() + CARD_PAD + (i as f32) * (r1_w + gap), r1_y),
+                    Vec2::new(r1_w, chip_h),
+                );
+                let locked = on && !self.cfg.pill_metrics.can_toggle_off(on);
+                if draw_metric_toggle_chip(ui, cr, label, on, locked, pal, pm_a, id) && !locked {
+                    match i {
+                        0 => self.cfg.pill_metrics.cpu_percent = !on,
+                        1 => self.cfg.pill_metrics.temp_c = !on,
+                        2 => self.cfg.pill_metrics.cpu_ghz = !on,
+                        _ => self.cfg.pill_metrics.ram = !on,
+                    }
+                    metrics_changed = true;
+                }
+            }
+
+            let r2_w = (inner_w - gap * 2.0) / 3.0;
+            let bat_label = if has_bat { "Battery" } else { "Battery (—)" };
+            let row2: [(&str, &str, bool); 3] = [
+                ("GPU %", "pm_gpu", self.cfg.pill_metrics.gpu_percent),
+                ("Net", "pm_net", self.cfg.pill_metrics.net),
+                (bat_label, "pm_bat", self.cfg.pill_metrics.battery),
+            ];
+            for (i, (label, id, on)) in row2.into_iter().enumerate() {
+                let cr = Rect::from_min_size(
+                    Pos2::new(pm_rect.left() + CARD_PAD + (i as f32) * (r2_w + gap), r2_y),
+                    Vec2::new(r2_w, chip_h),
+                );
+                let locked = on && !self.cfg.pill_metrics.can_toggle_off(on);
+                let dim = if i == 2 && !has_bat && !on { 0.65 } else { 1.0 };
+                if draw_metric_toggle_chip(ui, cr, label, on, locked, pal, pm_a * dim, id)
+                    && !locked
+                {
+                    match i {
+                        0 => self.cfg.pill_metrics.gpu_percent = !on,
+                        1 => self.cfg.pill_metrics.net = !on,
+                        _ => self.cfg.pill_metrics.battery = !on,
+                    }
+                    metrics_changed = true;
+                }
+            }
+
+            if metrics_changed {
+                self.cfg.pill_metrics.ensure_at_least_one();
+                save_config(&self.cfg);
+                self.pill_cache.key.clear();
+                if let Ok(mut st) = self.shared.0.lock() {
+                    st.pill_metrics = self.cfg.pill_metrics;
+                    st.last_pill_key =
+                        pill_readout_key(&self.cached_telemetry.latest, &self.cfg.pill_metrics);
+                }
+            }
+        }
+
+        ui.add_space(CARD_GAP);
+
         // === 2. PHYSICS CARD ===
         let (mot_a, mot_slide) = stag(0.28, 0.70);
         let (mot_rect, _) = ui.allocate_exact_size(Vec2::new(width, 72.0), Sense::hover());
@@ -3685,9 +4265,9 @@ impl NotchApp {
 
         ui.add_space(CARD_GAP);
 
-        // === 2B. DRAG GUIDES CARD ===
+        // === 2B. POSITION & DRAG GUIDES CARD ===
         let (gd_a, gd_slide) = stag(0.32, 0.74);
-        let (gd_rect, _) = ui.allocate_exact_size(Vec2::new(width, 142.0), Sense::hover());
+        let (gd_rect, _) = ui.allocate_exact_size(Vec2::new(width, 176.0), Sense::hover());
 
         if gd_a > 0.01 {
             let gd_rect = gd_rect.translate(Vec2::new(0.0, gd_slide));
@@ -3696,13 +4276,126 @@ impl NotchApp {
             ui.painter().text(
                 Pos2::new(gd_rect.left() + CARD_PAD, gd_rect.top() + 12.0),
                 Align2::LEFT_TOP,
-                "DRAG GUIDES",
+                "POSITION & GUIDES",
                 FontId::new(10.5, font_semibold()),
                 with_alpha(pal.text_muted, gd_a),
             );
 
-            let show_row = Rect::from_min_size(
+            // Monitor selector row
+            let mon_row = Rect::from_min_size(
                 Pos2::new(gd_rect.left() + CARD_PAD, gd_rect.top() + 34.0),
+                Vec2::new(gd_rect.width() - CARD_PAD * 2.0, 28.0),
+            );
+            ui.painter().text(
+                Pos2::new(mon_row.left(), mon_row.center().y),
+                Align2::LEFT_CENTER,
+                "Display",
+                FontId::new(12.0, FontFamily::Proportional),
+                with_alpha(pal.text_secondary, gd_a),
+            );
+            let mon_count = self.monitors.len();
+            let active_mon_idx = self
+                .monitors
+                .iter()
+                .position(|m| m.id == self.active_monitor_id)
+                .unwrap_or(0);
+            if mon_count <= 1 {
+                let badge = Rect::from_min_size(
+                    Pos2::new(mon_row.right() - 72.0, mon_row.center().y - 11.0),
+                    Vec2::new(72.0, 22.0),
+                );
+                ui.painter().rect_filled(
+                    badge,
+                    CornerRadius::same(7),
+                    with_alpha(pal.bg_raised, gd_a),
+                );
+                ui.painter().text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    "Primary",
+                    FontId::new(10.5, font_semibold()),
+                    with_alpha(pal.text_muted, gd_a),
+                );
+            } else if mon_count <= 4 {
+                let labels_owned: Vec<String> = self
+                    .monitors
+                    .iter()
+                    .map(|m| m.short_label.clone())
+                    .collect();
+                let labels_ref: Vec<&str> = labels_owned.iter().map(String::as_str).collect();
+                let seg_w = (mon_count as f32 * 40.0 + 12.0).min(176.0);
+                let seg_rect = Rect::from_min_size(
+                    Pos2::new(mon_row.right() - seg_w, mon_row.top() + 1.0),
+                    Vec2::new(seg_w, 26.0),
+                );
+                if let Some(picked) = draw_segmented_control(
+                    ui,
+                    ctx,
+                    seg_rect,
+                    &labels_ref,
+                    active_mon_idx,
+                    pal,
+                    gd_a,
+                    "mon_seg",
+                ) {
+                    if let Some(m) = self.monitors.get(picked).cloned() {
+                        self.move_to_monitor(ctx, m.id, m.is_primary);
+                    }
+                }
+            } else {
+                let step_w = 112.0;
+                let step_rect = Rect::from_min_size(
+                    Pos2::new(mon_row.right() - step_w, mon_row.top() + 1.0),
+                    Vec2::new(step_w, 26.0),
+                );
+                let prev_r = Rect::from_min_size(step_rect.min, Vec2::new(28.0, 26.0));
+                let next_r = Rect::from_min_size(
+                    Pos2::new(step_rect.right() - 28.0, step_rect.top()),
+                    Vec2::new(28.0, 26.0),
+                );
+                ui.painter().rect_filled(
+                    step_rect,
+                    CornerRadius::same(8),
+                    with_alpha(pal.bg_raised, gd_a),
+                );
+                let pr = ui.interact(prev_r, ui.id().with("mon_prev"), Sense::click());
+                let nr = ui.interact(next_r, ui.id().with("mon_next"), Sense::click());
+                ui.painter().text(
+                    prev_r.center(),
+                    Align2::CENTER_CENTER,
+                    "<",
+                    FontId::new(11.5, font_semibold()),
+                    with_alpha(pal.text_secondary, gd_a),
+                );
+                ui.painter().text(
+                    step_rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{} / {}", active_mon_idx + 1, mon_count),
+                    FontId::new(11.0, FontFamily::Monospace),
+                    with_alpha(pal.text_primary, gd_a),
+                );
+                ui.painter().text(
+                    next_r.center(),
+                    Align2::CENTER_CENTER,
+                    ">",
+                    FontId::new(11.5, font_semibold()),
+                    with_alpha(pal.text_secondary, gd_a),
+                );
+                if pr.clicked() {
+                    let ni = (active_mon_idx + mon_count - 1) % mon_count;
+                    if let Some(m) = self.monitors.get(ni).cloned() {
+                        self.move_to_monitor(ctx, m.id, m.is_primary);
+                    }
+                } else if nr.clicked() {
+                    let ni = (active_mon_idx + 1) % mon_count;
+                    if let Some(m) = self.monitors.get(ni).cloned() {
+                        self.move_to_monitor(ctx, m.id, m.is_primary);
+                    }
+                }
+            }
+
+            let show_row = Rect::from_min_size(
+                Pos2::new(gd_rect.left() + CARD_PAD, gd_rect.top() + 68.0),
                 Vec2::new(gd_rect.width() - CARD_PAD * 2.0, 26.0),
             );
             if draw_animated_toggle_row(
@@ -3720,7 +4413,7 @@ impl NotchApp {
             }
 
             let int_track = Rect::from_min_size(
-                Pos2::new(gd_rect.left() + CARD_PAD, gd_rect.top() + 66.0),
+                Pos2::new(gd_rect.left() + CARD_PAD, gd_rect.top() + 100.0),
                 Vec2::new(gd_rect.width() - CARD_PAD * 2.0, 28.0),
             );
             let int_idx = match self.cfg.guide_intensity {
@@ -3745,10 +4438,12 @@ impl NotchApp {
             }
 
             let reset_rect = Rect::from_min_size(
-                Pos2::new(gd_rect.left() + CARD_PAD, gd_rect.top() + 102.0),
+                Pos2::new(gd_rect.left() + CARD_PAD, gd_rect.top() + 136.0),
                 Vec2::new(gd_rect.width() - CARD_PAD * 2.0, 26.0),
             );
-            let reset_resp = ui.interact(reset_rect, ui.id().with("reset_pos_btn"), Sense::click());
+            let reset_resp = ui
+                .interact(reset_rect, ui.id().with("reset_pos_btn"), Sense::click())
+                .on_hover_text("Reset to primary monitor Top-center");
             let btn_bg = if reset_resp.is_pointer_button_down_on() {
                 pal.pressed_fill(gd_a)
             } else if reset_resp.hovered() {
@@ -3781,7 +4476,7 @@ impl NotchApp {
 
         // === 3. SYSTEM CARD ===
         let (sys_a, sys_slide) = stag(0.35, 0.78);
-        let (sys_rect, _) = ui.allocate_exact_size(Vec2::new(width, 104.0), Sense::hover());
+        let (sys_rect, _) = ui.allocate_exact_size(Vec2::new(width, 136.0), Sense::hover());
 
         if sys_a > 0.01 {
             let sys_rect = sys_rect.translate(Vec2::new(0.0, sys_slide));
@@ -3834,6 +4529,30 @@ impl NotchApp {
                     self.desktop_icon_enabled = next;
                 }
             }
+
+            let row3 = Rect::from_min_size(
+                Pos2::new(sys_rect.left() + CARD_PAD, sys_rect.top() + 100.0),
+                Vec2::new(sys_rect.width() - CARD_PAD * 2.0, 26.0),
+            );
+            if draw_animated_toggle_row(
+                ui,
+                ctx,
+                row3,
+                "Auto-hide on fullscreen",
+                self.cfg.auto_hide_fullscreen,
+                pal,
+                sys_a,
+                "toggle_autohide_fs",
+            ) {
+                self.cfg.auto_hide_fullscreen = !self.cfg.auto_hide_fullscreen;
+                save_config(&self.cfg);
+                if let Ok(mut st) = self.shared.0.lock() {
+                    st.auto_hide_fullscreen = self.cfg.auto_hide_fullscreen;
+                    if !self.cfg.auto_hide_fullscreen {
+                        st.fullscreen_active = false;
+                    }
+                }
+            }
         }
 
         ui.add_space(12.0);
@@ -3846,7 +4565,11 @@ impl NotchApp {
             ui.painter().text(
                 Pos2::new(about_rect.left() + 4.0, about_rect.top() + 2.0),
                 Align2::LEFT_TOP,
-                "NOTCHelemetry v0.5.1 · Made by MarlGian",
+                concat!(
+                    "NOTCHelemetry v",
+                    env!("CARGO_PKG_VERSION"),
+                    " · Made by MarlGian"
+                ),
                 FontId::new(10.5, FontFamily::Proportional),
                 with_alpha(pal.text_muted, foot_a),
             );
@@ -4101,6 +4824,54 @@ fn draw_animated_toggle_row(
         Pos2::new(knob_x, pill_rect.center().y),
         7.0,
         with_alpha(knob_col, alpha),
+    );
+    resp.clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_metric_toggle_chip(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    locked: bool,
+    pal: &Palette,
+    alpha: f32,
+    id: &str,
+) -> bool {
+    let sense = if locked {
+        Sense::hover()
+    } else {
+        Sense::click()
+    };
+    let resp = ui.interact(rect, ui.id().with(id), sense);
+    let bg = if enabled {
+        with_alpha(pal.accent, alpha * 0.18)
+    } else if resp.hovered() {
+        with_alpha(pal.bg_raised, alpha * 0.95)
+    } else {
+        with_alpha(pal.bg_raised, alpha * 0.65)
+    };
+    let border = if enabled {
+        Stroke::new(1.0_f32, with_alpha(pal.accent, alpha * 0.55))
+    } else {
+        Stroke::new(1.0_f32, pal.hairline(alpha * 0.6))
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(8), bg, border, StrokeKind::Inside);
+    let text_col = if enabled {
+        pal.accent
+    } else if resp.hovered() {
+        pal.text_primary
+    } else {
+        pal.text_muted
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::new(10.5, font_semibold()),
+        with_alpha(text_col, alpha),
     );
     resp.clicked()
 }
@@ -5042,6 +5813,9 @@ mod tests {
         assert!(parsed.show_drag_guides);
         assert_eq!(parsed.guide_intensity, GuideIntensity::Normal);
         assert!(!parsed.allow_floating);
+        assert!(parsed.monitor_id.is_none());
+        assert!(parsed.auto_hide_fullscreen);
+        assert_eq!(parsed.pill_metrics, PillMetrics::default());
         assert_eq!(parsed.shortcuts.len(), 1);
 
         let reserialized = serde_json::to_string(&parsed).expect("config should serialize");
@@ -5049,6 +5823,98 @@ mod tests {
             !reserialized.contains("idle_motion"),
             "idle_motion must not be written anymore: {}",
             reserialized
+        );
+    }
+
+    #[test]
+    fn pill_metrics_all_false_falls_back_to_cpu() {
+        let json = r#"{
+            "theme_mode": "Dark",
+            "custom_bg": [20, 20, 21],
+            "custom_accent": [56, 189, 248],
+            "shortcuts": [],
+            "pill_metrics": {
+                "cpu_percent": false,
+                "cpu_ghz": false,
+                "temp_c": false,
+                "ram": false,
+                "gpu_percent": false,
+                "net": false,
+                "battery": false
+            }
+        }"#;
+        let mut parsed: AppConfig = serde_json::from_str(json).expect("config should parse");
+        parsed.pill_metrics.ensure_at_least_one();
+        assert_eq!(parsed.pill_metrics.enabled_count(), 1);
+        assert!(parsed.pill_metrics.cpu_percent);
+        assert!(!parsed.pill_metrics.can_toggle_off(true));
+        assert!(parsed.pill_metrics.can_toggle_off(false));
+    }
+
+    #[test]
+    fn pill_metrics_sizing_and_min_win_floor() {
+        let def = PillMetrics::default();
+        assert_eq!(
+            collapsed_size(DockEdge::Top, &def, true),
+            Vec2::new(276.0, 32.0)
+        );
+        assert_eq!(
+            collapsed_size(DockEdge::Left, &def, true),
+            Vec2::new(56.0, 168.0)
+        );
+
+        // Single metric shrinks pill width, but window preserves MIN_WIN_W (144px) for Right-edge docking
+        let single = PillMetrics {
+            cpu_percent: true,
+            cpu_ghz: false,
+            temp_c: false,
+            ram: false,
+            gpu_percent: false,
+            net: false,
+            battery: false,
+        };
+        let sz_h = collapsed_size(DockEdge::Top, &single, false);
+        assert!(sz_h.x < MIN_WIN_W);
+        let sz_v = collapsed_size(DockEdge::Right, &single, false);
+        assert_eq!(sz_v, Vec2::new(VERT_PILL_W, 29.0 + 33.0 + 7.0));
+
+        let work = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1040.0));
+        let right_win = compact_dock_window_rect(work, DockEdge::Right, 0.5, sz_v, 0.0);
+        assert!(right_win.width() >= MIN_WIN_W);
+        assert!((right_win.right() - work.right()).abs() < 0.01);
+
+        let top_win = compact_dock_window_rect(work, DockEdge::Top, 0.5, sz_h, 0.0);
+        assert!(top_win.width() >= MIN_WIN_W);
+
+        // Battery-only on a desktop without battery falls back to CPU % (never blank)
+        let bat_only = PillMetrics {
+            cpu_percent: false,
+            cpu_ghz: false,
+            temp_c: false,
+            ram: false,
+            gpu_percent: false,
+            net: false,
+            battery: true,
+        };
+        let eff_no_bat = effective_pill_metrics(&bat_only, false);
+        assert!(eff_no_bat.cpu_percent && !eff_no_bat.battery);
+        let eff_with_bat = effective_pill_metrics(&bat_only, true);
+        assert!(!eff_with_bat.cpu_percent && eff_with_bat.battery);
+
+        // Adding GPU + Net + Battery expands both orientations
+        let all = PillMetrics {
+            cpu_percent: true,
+            cpu_ghz: true,
+            temp_c: true,
+            ram: true,
+            gpu_percent: true,
+            net: true,
+            battery: true,
+        };
+        assert!(collapsed_size(DockEdge::Top, &all, true).x > 276.0);
+        assert_eq!(
+            collapsed_size(DockEdge::Left, &all, true).y,
+            29.0 + 8.0 * 33.0 + 7.0
         );
     }
 
