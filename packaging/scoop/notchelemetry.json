@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/marlgian/notchelemetry/releases/download/v0.6.0/NOTCHelemetry.exe",
-            "hash": "d090277347e640df8287f10735be68ca1ecc88168023380d7aa04a86cdb58cf2"
+            "hash": "ae76f19de9bf3dc2ed9a3b884a9b25b83031981b63758c42cc4bc46a26b2fec5"
         }
     },
     "bin": "NOTCHelemetry.exe",
