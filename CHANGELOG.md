@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-17
+
+### Fixed
+- **1-frame drag-start stretch (`src/main.rs`):** Moved Drag Guides, off-screen cursor chevron, gooey neck, ripples, and the moving collapsed pill during drag/landing onto a separate, pre-sized full-screen transparent deferred viewport (`notch_drag_overlay`) that stays `visible: false` at idle (0 repaints / 0 GL swaps, `0.00%` idle CPU). The main compact pill window never resizes to full-screen on drag start, and transitions via a zero-stretch transparent handoff while staying `Visible(true)` so Windows continues dispatching `RedrawRequested`.
+
 ## [0.6.1] - 2026-12-17
 
 ### Changed

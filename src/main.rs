@@ -15,7 +15,7 @@ use config::{
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
     Galley, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions,
-    Vec2, ViewportCommand,
+    Vec2, ViewportCommand, ViewportId,
 };
 use icons::IconLoader;
 use monitor::{
@@ -819,6 +819,47 @@ struct PillGalleyCache {
     vert_pairs: Vec<(Arc<Galley>, Arc<Galley>)>,
 }
 
+fn drag_overlay_id() -> ViewportId {
+    ViewportId::from_hash_of("notch_drag_overlay")
+}
+
+/// Snapshot of one frame rendered inside the pre-sized full-screen drag overlay viewport.
+/// All positions are in logical virtual-screen coordinates; the overlay subtracts `work.min`.
+#[derive(Clone)]
+struct DragOverlayFrame {
+    work: Rect,
+    blob_screen: Rect,
+    shell_screen_pts: Vec<Pos2>,
+    anchor_edge: Option<DockEdge>,
+    corner_r: f32,
+    active_snap: Option<MagneticSnap>,
+    ghost_screen: Option<Rect>,
+    cursor_outside_work: Option<Pos2>,
+    readout: String,
+    show_drag_guides: bool,
+    drag_guide_alpha: f32,
+    guide_intensity: GuideIntensity,
+    win_anim_enabled: bool,
+    elapsed_total: f32,
+    pal: Palette,
+    border_col: Color32,
+    dot_color: Color32,
+    pill_alpha: f32,
+    active_edge: DockEdge,
+    fixed_pill_screen: Rect,
+    snap: telemetry::TelemetrySnapshot,
+    pill_metrics: PillMetrics,
+    ripples: Vec<Ripple>,
+    neck_screen_poly: Option<Vec<Pos2>>,
+    dragging_free: bool,
+}
+
+#[derive(Default)]
+struct DragOverlayShared {
+    frame: Option<DragOverlayFrame>,
+    pill_cache: PillGalleyCache,
+}
+
 /// Cached CPU chart spline, gradient fill mesh, and peak badge (rebuilt strictly at 1 Hz or on theme/rect change).
 struct ChartCache {
     version: u64,
@@ -893,6 +934,13 @@ struct NotchApp {
     last_ppp: f32,
     display_watcher: DisplayChangeWatcher,
     hidden_for_fullscreen: bool,
+    overlay_shared: Arc<Mutex<DragOverlayShared>>,
+    overlay_painted: Arc<AtomicBool>,
+    overlay_rect: Rect,
+    overlay_shown: bool,
+    overlay_wait_frames: u8,
+    root_hidden_for_overlay: bool,
+    root_handoff_frames: u8,
     last_work_rect: Rect,
     last_work_check: Instant,
     win_rect: Rect,
@@ -1185,6 +1233,13 @@ impl NotchApp {
             last_ppp: 1.0,
             display_watcher,
             hidden_for_fullscreen: false,
+            overlay_shared: Arc::new(Mutex::new(DragOverlayShared::default())),
+            overlay_painted: Arc::new(AtomicBool::new(false)),
+            overlay_rect: work,
+            overlay_shown: false,
+            overlay_wait_frames: 0,
+            root_hidden_for_overlay: false,
+            root_handoff_frames: 0,
             last_work_rect: work,
             last_work_check: now - Duration::from_secs(5),
             win_rect: init_win,
@@ -1310,8 +1365,8 @@ impl NotchApp {
                 self.w_spring.snap_to(col_sz.x);
                 self.h_spring.snap_to(col_sz.y);
             } else {
-                // Expand to full work area for smooth glide across screen to Top-center!
-                self.apply_window_rect(ctx, work);
+                // Smooth glide across screen to Top-center inside the pre-sized drag overlay
+                // (keeps the main compact pill window from resizing to full-screen).
                 self.pos_spring.set_params_ratio(220.0, 0.54);
                 self.w_spring.set_params_ratio(260.0, 0.56);
                 self.h_spring.set_params_ratio(260.0, 0.56);
@@ -1567,12 +1622,15 @@ impl NotchApp {
             || self.landing_pending
             || self.drag_guide_alpha > 0.005
         {
-            work
+            // Keep the main compact window untouched while the separate pre-sized
+            // drag overlay viewport handles full-screen drag & guide rendering.
+            self.win_rect
         } else if self.target_open {
             let exp_sz = self.current_expanded_size();
             compact_dock_window_rect(work, self.cfg.dock_edge, self.cfg.dock_ratio, exp_sz, 44.0)
         } else if self.all_springs_settled() {
-            let shrink_ready = self.compact_shrink_at.map(|t| now >= t).unwrap_or(true);
+            let shrink_ready = self.root_hidden_for_overlay
+                || self.compact_shrink_at.map(|t| now >= t).unwrap_or(true);
             if shrink_ready {
                 self.compact_shrink_at = None;
                 let col_sz = self.current_collapsed_size(self.cfg.dock_edge);
@@ -1764,6 +1822,8 @@ impl eframe::App for NotchApp {
         let want_hidden = self.cfg.auto_hide_fullscreen
             && fullscreen_active
             && !self.dragging_free
+            && !self.overlay_shown
+            && !self.root_hidden_for_overlay
             && !self.show_settings
             && !self.dialog_open
             && self.capture_scenario.is_none();
@@ -1865,7 +1925,6 @@ impl eframe::App for NotchApp {
                 self.cursor_outside_work = None;
                 self.drag_grab_offset = Vec2::ZERO;
                 self.pos_spring.set_params_ratio(280.0, 0.62);
-                self.apply_window_rect(ctx, work);
             }
         }
 
@@ -1877,7 +1936,6 @@ impl eframe::App for NotchApp {
         let capture_drag_anim =
             self.capture_scenario.as_deref() == Some("drag-anim") && self.capture_phase == 1;
         if self.dragging_free {
-            self.apply_window_rect(ctx, work);
             let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape))
                 || unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
             let primary_down = perf_drag_override
@@ -1967,7 +2025,6 @@ impl eframe::App for NotchApp {
                                 self.active_snap = None;
                                 self.drag_ghost_rect = None;
                                 self.prev_snapped_center = false;
-                                self.apply_window_rect(ctx, work);
                             }
                         }
                         Some(Pos2::new(px as f32 / ppp, py as f32 / ppp))
@@ -2310,68 +2367,39 @@ impl eframe::App for NotchApp {
 
         let local_work = work.translate(-win_off);
         let mut hit_local_rect = blob_rect;
+        let overlay_active =
+            self.dragging_free || self.landing_pending || self.drag_guide_alpha > 0.005;
+        // Keep ROOT 100% transparent (while staying Visible(true) so Windows continues firing
+        // RedrawRequested) whenever the drag overlay is owning the pill, and during frame 0 of
+        // the exit handoff while ROOT resizes to the new docked rect.
+        let paint_root_blob =
+            !self.root_hidden_for_overlay || (!overlay_active && self.root_handoff_frames >= 1);
+        let mut overlay_frame_data: Option<DragOverlayFrame> = None;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                // === 1. DRAG GUIDES ("NEVER GET LOST") & MAGNETIC SNAP OVERLAY ===
-                if self.cfg.show_drag_guides && self.drag_guide_alpha > 0.005 {
-                    let ghost_local = self.drag_ghost_rect.map(|r| r.translate(-win_off));
-                    draw_drag_guides(
-                        ui.painter(),
-                        local_work,
-                        blob_rect,
-                        self.active_snap,
-                        ghost_local,
-                        &self.last_drag_readout,
-                        self.drag_guide_alpha,
-                        self.cfg.guide_intensity,
-                        self.win_anim_enabled,
-                        elapsed_total,
-                        &pal,
-                    );
-                }
-
-                // Off-screen cursor chevron pointing toward cursor when dragged outside work area
-                if self.dragging_free {
-                    if let Some(out_cur) = self.cursor_outside_work {
-                        draw_offscreen_chevron(
-                            ui.painter(),
-                            local_work,
-                            out_cur - win_off,
-                            &pal,
-                            self.drag_guide_alpha.max(0.85),
-                        );
-                    }
+                // Compute gooey neck (in local_work coordinates) for the active overlay
+                let neck_local_poly = if self.dragging_free {
                     if let Some(ms) = self.active_snap {
-                        // Stretching metaball-style gooey neck toward magnetic edge
                         if self.cfg.physics_enabled {
-                            if let Some(neck) = build_gooey_neck_polygon(
-                                blob_rect,
-                                ms.edge,
-                                local_work,
-                                SNAP_RADIUS,
-                            ) {
-                                ui.painter().add(Shape::convex_polygon(
-                                    neck,
-                                    pal.bg_window,
-                                    Stroke::NONE,
-                                ));
-                            }
+                            build_gooey_neck_polygon(blob_rect, ms.edge, local_work, SNAP_RADIUS)
+                        } else {
+                            None
                         }
+                    } else {
+                        None
                     }
                 } else if self.cfg.physics_enabled && !self.pos_spring.is_settled() {
-                    // Gooey neck during elastic release/landing onto the target edge
-                    if let Some(neck) = build_gooey_neck_polygon(
+                    build_gooey_neck_polygon(
                         blob_rect,
                         self.cfg.dock_edge,
                         local_work,
                         SNAP_RADIUS * 0.85,
-                    ) {
-                        ui.painter()
-                            .add(Shape::convex_polygon(neck, pal.bg_window, Stroke::NONE));
-                    }
-                }
+                    )
+                } else {
+                    None
+                };
 
                 // === 2. SOFT-BODY GOOEY BLOB SHELL (exact rigid rounded rect when settled) ===
                 let scale_vec = Vec2::new(self.scale_spring.x.pos, self.scale_spring.y.pos);
@@ -2447,42 +2475,44 @@ impl eframe::App for NotchApp {
                     pal.hairline(0.85)
                 };
 
-                // Filled anti-aliased shell with Stroke::NONE (prevents mitered corner spikes!)
-                ui.painter().add(Shape::convex_polygon(
-                    shell_pts.clone(),
-                    pal.bg_window,
-                    Stroke::NONE,
-                ));
-                // Free-edge 1px border (skips flush docked bezel so zero corner sliver ever appears!)
-                draw_free_contour_stroke(
-                    ui.painter(),
-                    &shell_pts,
-                    blob_rect,
-                    anchor_edge,
-                    Stroke::new(1.0_f32, border_col),
-                );
-
-                // Subtle 1px top inner highlight only when top edge is free (never over Top bezel corners)
-                if anchor_edge != Some(DockEdge::Top) {
-                    let hl_inset = corner_r.min(blob_rect.width() * 0.3);
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(blob_rect.left() + hl_inset, blob_rect.top() + 1.0),
-                            Pos2::new(blob_rect.right() - hl_inset, blob_rect.top() + 1.0),
-                        ],
-                        Stroke::new(1.0_f32, pal.top_highlight(0.8)),
+                if paint_root_blob {
+                    // Filled anti-aliased shell with Stroke::NONE (prevents mitered corner spikes!)
+                    ui.painter().add(Shape::convex_polygon(
+                        shell_pts.clone(),
+                        pal.bg_window,
+                        Stroke::NONE,
+                    ));
+                    // Free-edge 1px border (skips flush docked bezel so zero corner sliver ever appears!)
+                    draw_free_contour_stroke(
+                        ui.painter(),
+                        &shell_pts,
+                        blob_rect,
+                        anchor_edge,
+                        Stroke::new(1.0_f32, border_col),
                     );
-                }
 
-                // Expanding accent ripple rings (click release & landing feedback)
-                for rip in &self.ripples {
-                    let a = rip.alpha();
-                    if a > 0.01 {
-                        ui.painter().circle_stroke(
-                            rip.center - win_off,
-                            rip.radius,
-                            Stroke::new(1.6_f32, with_alpha(pal.accent, a)),
+                    // Subtle 1px top inner highlight only when top edge is free (never over Top bezel corners)
+                    if anchor_edge != Some(DockEdge::Top) {
+                        let hl_inset = corner_r.min(blob_rect.width() * 0.3);
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(blob_rect.left() + hl_inset, blob_rect.top() + 1.0),
+                                Pos2::new(blob_rect.right() - hl_inset, blob_rect.top() + 1.0),
+                            ],
+                            Stroke::new(1.0_f32, pal.top_highlight(0.8)),
                         );
+                    }
+
+                    // Expanding accent ripple rings (click release & landing feedback)
+                    for rip in &self.ripples {
+                        let a = rip.alpha();
+                        if a > 0.01 {
+                            ui.painter().circle_stroke(
+                                rip.center - win_off,
+                                rip.radius,
+                                Stroke::new(1.6_f32, with_alpha(pal.accent, a)),
+                            );
+                        }
                     }
                 }
 
@@ -2575,7 +2605,6 @@ impl eframe::App for NotchApp {
                                 self.press_down_on_blob = false;
                                 self.scale_spring.set_target(Pos2::new(1.0, 1.0));
                                 self.drag_grab_offset = blob_rect.center() - cur;
-                                self.apply_window_rect(ctx, work);
                             }
                         }
                     } else if pill_resp.double_clicked() && !self.dragging_free {
@@ -2608,18 +2637,53 @@ impl eframe::App for NotchApp {
                         }
                     }
 
-                    let pill_painter = ui.painter().with_clip_rect(blob_rect.shrink(2.0));
-                    draw_collapsed_pill_cached(
-                        &pill_painter,
-                        &mut self.pill_cache,
-                        fixed_pill_rect,
-                        active_edge,
-                        &snap,
-                        &self.cfg.pill_metrics,
+                    if paint_root_blob {
+                        let pill_painter = ui.painter().with_clip_rect(blob_rect.shrink(2.0));
+                        draw_collapsed_pill_cached(
+                            &pill_painter,
+                            &mut self.pill_cache,
+                            fixed_pill_rect,
+                            active_edge,
+                            &snap,
+                            &self.cfg.pill_metrics,
+                            dot_color,
+                            &pal,
+                            pill_alpha,
+                        );
+                    }
+                }
+
+                let overlay_active_now =
+                    self.dragging_free || self.landing_pending || self.drag_guide_alpha > 0.005;
+                if overlay_active_now {
+                    overlay_frame_data = Some(DragOverlayFrame {
+                        work,
+                        blob_screen: blob_rect.translate(win_off),
+                        shell_screen_pts: shell_pts.iter().map(|&p| p + win_off).collect(),
+                        anchor_edge,
+                        corner_r,
+                        active_snap: self.active_snap,
+                        ghost_screen: self.drag_ghost_rect,
+                        cursor_outside_work: self.cursor_outside_work,
+                        readout: self.last_drag_readout.clone(),
+                        show_drag_guides: self.cfg.show_drag_guides,
+                        drag_guide_alpha: self.drag_guide_alpha,
+                        guide_intensity: self.cfg.guide_intensity,
+                        win_anim_enabled: self.win_anim_enabled,
+                        elapsed_total,
+                        pal,
+                        border_col,
                         dot_color,
-                        &pal,
                         pill_alpha,
-                    );
+                        active_edge,
+                        fixed_pill_screen: fixed_pill_rect.translate(win_off),
+                        snap: snap.clone(),
+                        pill_metrics: self.cfg.pill_metrics,
+                        ripples: self.ripples.clone(),
+                        neck_screen_poly: neck_local_poly
+                            .map(|pts| pts.into_iter().map(|p| p + win_off).collect()),
+                        dragging_free: self.dragging_free,
+                    });
                 }
 
                 // === 4. CRISP UNWARPED EXPANDED DASHBOARD (skipped completely when collapsed!) ===
@@ -2854,6 +2918,77 @@ impl eframe::App for NotchApp {
                 }
             });
 
+        // === 5. PRE-SIZED FULL-SCREEN DRAG OVERLAY VIEWPORT (zero 1-frame stretch on drag start!) ===
+        // Stays `visible: false` with 0 repaints / 0 GL swaps when idle.
+        let overlay_id = drag_overlay_id();
+        let rect_diff = |a: Rect, b: Rect| {
+            (a.left() - b.left()).abs() > 1.0
+                || (a.top() - b.top()).abs() > 1.0
+                || (a.width() - b.width()).abs() > 1.0
+                || (a.height() - b.height()).abs() > 1.0
+        };
+        if let Some(frame_data) = overlay_frame_data {
+            self.root_handoff_frames = 0;
+            if rect_diff(self.overlay_rect, work) {
+                self.overlay_rect = work;
+                self.overlay_painted.store(false, Ordering::Release);
+                self.overlay_wait_frames = 0;
+            }
+            if let Ok(mut shared_ov) = self.overlay_shared.lock() {
+                shared_ov.frame = Some(frame_data);
+            }
+            // Show the pre-sized full-screen overlay immediately (Windows requires Visible(true)
+            // for WM_PAINT/RedrawRequested), then clear ROOT to transparent once the overlay has
+            // painted its first frame (zero stretch AND zero 1-frame blank blink!).
+            self.overlay_shown = true;
+            ctx.request_repaint_after_for(Duration::from_millis(1), overlay_id);
+            if self.overlay_painted.load(Ordering::Acquire) || self.overlay_wait_frames >= 2 {
+                self.root_hidden_for_overlay = true;
+            } else {
+                self.overlay_wait_frames = self.overlay_wait_frames.saturating_add(1);
+            }
+        } else if self.overlay_shown || self.root_hidden_for_overlay {
+            // Frame 0: transparent ROOT resizes/moves to new docked rect (stretches only alpha=0).
+            // Frame 1: ROOT paints its docked pill at the exact new rect.
+            // Frame 2: hide overlay cleanly with zero stretch and zero blink.
+            self.root_handoff_frames = self.root_handoff_frames.saturating_add(1);
+            if self.root_handoff_frames >= 3 {
+                self.root_hidden_for_overlay = false;
+                self.overlay_shown = false;
+                self.overlay_painted.store(false, Ordering::Release);
+                self.overlay_wait_frames = 0;
+                if let Ok(mut shared_ov) = self.overlay_shared.lock() {
+                    shared_ov.frame = None;
+                }
+            }
+        } else if rect_diff(self.overlay_rect, work) {
+            // Keep the hidden overlay pre-sized to the active monitor while idle
+            self.overlay_rect = work;
+        }
+
+        let ov_shared_ref = self.overlay_shared.clone();
+        let ov_painted_ref = self.overlay_painted.clone();
+        let overlay_builder = egui::ViewportBuilder::default()
+            .with_title("NOTCHelemetry Drag Overlay")
+            .with_position([
+                self.overlay_rect.left().round(),
+                self.overlay_rect.top().round(),
+            ])
+            .with_inner_size([
+                self.overlay_rect.width().round().max(1.0),
+                self.overlay_rect.height().round().max(1.0),
+            ])
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_mouse_passthrough(true)
+            .with_visible(self.overlay_shown);
+        ctx.show_viewport_deferred(overlay_id, overlay_builder, move |ov_ctx, _class| {
+            render_drag_overlay(ov_ctx, &ov_shared_ref, &ov_painted_ref);
+        });
+
         // Update shared geometry & state for Condvar-sleeping watcher thread
         let hit_screen_rect = hit_local_rect.translate(win_off);
 
@@ -2876,7 +3011,9 @@ impl eframe::App for NotchApp {
             || self.drag_pending_after_collapse
             || self.landing_pending
             || drag_guide_fading
-            || self.compact_shrink_at.is_some();
+            || self.compact_shrink_at.is_some()
+            || self.overlay_shown
+            || self.root_hidden_for_overlay;
 
         self.was_animating = interactive_anim;
         self.anim_active.store(interactive_anim, Ordering::Relaxed);
@@ -2899,7 +3036,10 @@ impl eframe::App for NotchApp {
             st.in_settings = self.show_settings || self.dialog_open;
             st.dragging = self.dragging_free || self.drag_pending_after_collapse;
             st.needs_passthrough_watch = has_transparent_margin && !st.dragging && !st.in_settings;
-            if st.dragging || st.in_settings || !has_transparent_margin {
+            if self.root_hidden_for_overlay && overlay_active {
+                st.want_passthrough = true;
+                desired_passthrough = true;
+            } else if st.dragging || st.in_settings || !has_transparent_margin {
                 st.want_passthrough = false;
                 desired_passthrough = false;
             }
@@ -2990,7 +3130,6 @@ impl eframe::App for NotchApp {
                         self.capture_phase = 1;
                         self.dragging_free = true;
                         self.prev_dock_before_drag = (self.cfg.dock_edge, self.cfg.dock_ratio);
-                        self.apply_window_rect(ctx, work);
                         ctx.request_repaint();
                     } else if self.capture_phase == 1 && el >= 1.1 && !self.capture_rect_written {
                         self.capture_rect_written = true;
@@ -3037,7 +3176,6 @@ impl eframe::App for NotchApp {
                         self.capture_phase = 1;
                         self.dragging_free = true;
                         self.prev_dock_before_drag = (self.cfg.dock_edge, self.cfg.dock_ratio);
-                        self.apply_window_rect(ctx, work);
                         ctx.request_repaint();
                     } else if self.capture_phase == 1 && el >= 2.85 {
                         self.capture_phase = 2;
@@ -3124,7 +3262,6 @@ impl eframe::App for NotchApp {
                         self.perf.scenario_phase = 1;
                         self.dragging_free = true;
                         self.prev_dock_before_drag = (self.cfg.dock_edge, self.cfg.dock_ratio);
-                        self.apply_window_rect(ctx, work);
                         ctx.request_repaint();
                     } else if self.perf.scenario_phase == 1 && el >= 3.8 {
                         self.perf.scenario_phase = 2;
@@ -3211,6 +3348,120 @@ impl eframe::App for NotchApp {
             }
         }
     }
+}
+
+/// Render the drag guides, gooey neck, ripples, and moving collapsed pill inside the
+/// separate pre-sized full-screen transparent overlay viewport (`notch_drag_overlay`).
+/// While idle (`shared.frame` is `None`), this viewport stays `visible: false` and is never repainted.
+fn render_drag_overlay(
+    ctx: &egui::Context,
+    shared: &Arc<Mutex<DragOverlayShared>>,
+    painted: &Arc<AtomicBool>,
+) {
+    let Ok(mut guard) = shared.lock() else {
+        return;
+    };
+    let Some(frame) = guard.frame.clone() else {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |_ui| {});
+        return;
+    };
+
+    let ov_off = frame.work.min.to_vec2();
+    let local_work = frame.work.translate(-ov_off);
+    let blob_rect = frame.blob_screen.translate(-ov_off);
+    let shell_pts: Vec<Pos2> = frame.shell_screen_pts.iter().map(|&p| p - ov_off).collect();
+    let fixed_pill_rect = frame.fixed_pill_screen.translate(-ov_off);
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(ctx, |ui| {
+            let p = ui.painter();
+            if frame.show_drag_guides && frame.drag_guide_alpha > 0.005 {
+                let ghost_local = frame.ghost_screen.map(|r| r.translate(-ov_off));
+                draw_drag_guides(
+                    p,
+                    local_work,
+                    blob_rect,
+                    frame.active_snap,
+                    ghost_local,
+                    &frame.readout,
+                    frame.drag_guide_alpha,
+                    frame.guide_intensity,
+                    frame.win_anim_enabled,
+                    frame.elapsed_total,
+                    &frame.pal,
+                );
+            }
+            if frame.dragging_free {
+                if let Some(out_cur) = frame.cursor_outside_work {
+                    draw_offscreen_chevron(
+                        p,
+                        local_work,
+                        out_cur - ov_off,
+                        &frame.pal,
+                        frame.drag_guide_alpha.max(0.85),
+                    );
+                }
+            }
+            if let Some(ref neck) = frame.neck_screen_poly {
+                let neck_local: Vec<Pos2> = neck.iter().map(|&pt| pt - ov_off).collect();
+                p.add(Shape::convex_polygon(
+                    neck_local,
+                    frame.pal.bg_window,
+                    Stroke::NONE,
+                ));
+            }
+            p.add(Shape::convex_polygon(
+                shell_pts.clone(),
+                frame.pal.bg_window,
+                Stroke::NONE,
+            ));
+            draw_free_contour_stroke(
+                p,
+                &shell_pts,
+                blob_rect,
+                frame.anchor_edge,
+                Stroke::new(1.0_f32, frame.border_col),
+            );
+            if frame.anchor_edge != Some(DockEdge::Top) {
+                let hl_inset = frame.corner_r.min(blob_rect.width() * 0.3);
+                p.line_segment(
+                    [
+                        Pos2::new(blob_rect.left() + hl_inset, blob_rect.top() + 1.0),
+                        Pos2::new(blob_rect.right() - hl_inset, blob_rect.top() + 1.0),
+                    ],
+                    Stroke::new(1.0_f32, frame.pal.top_highlight(0.8)),
+                );
+            }
+            for rip in &frame.ripples {
+                let a = rip.alpha();
+                if a > 0.01 {
+                    p.circle_stroke(
+                        rip.center - ov_off,
+                        rip.radius,
+                        Stroke::new(1.6_f32, with_alpha(frame.pal.accent, a)),
+                    );
+                }
+            }
+            if frame.pill_alpha > 0.01 {
+                let pill_painter = p.with_clip_rect(blob_rect.shrink(2.0));
+                draw_collapsed_pill_cached(
+                    &pill_painter,
+                    &mut guard.pill_cache,
+                    fixed_pill_rect,
+                    frame.active_edge,
+                    &frame.snap,
+                    &frame.pill_metrics,
+                    frame.dot_color,
+                    &frame.pal,
+                    frame.pill_alpha,
+                );
+            }
+        });
+
+    painted.store(true, Ordering::Release);
 }
 
 trait SpringTargetPos {
