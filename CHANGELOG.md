@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-17
+
+### Changed
+- **Single-frame idle repaints (`src/main.rs`):** Added `request_single_repaint` (`request_repaint_after(1ms)`) for 1 Hz telemetry wakes, display-change notifications, and zero-remainder animation frames to avoid `egui` 0.31's `Duration::ZERO` double-repaint behavior — cutting resting frame rate from `2.0 fps` to `1.0 fps` (−50% idle OpenGL swaps).
+- **On-demand telemetry & lazy GPU PDH query (`src/telemetry.rs`):**
+  - Moved GPU engine and adapter memory PDH counters onto a separate `gpu_query` that is opened lazily only when the dashboard is open or `GPU %` is enabled on the collapsed pill.
+  - Added an `AtomicU8` sample mask (`MASK_GPU`, `MASK_NET`, `MASK_DISK`, `MASK_BATTERY`) with immediate `Condvar` wake when a metric becomes visible, skipping `GetIfTable2` (`1.3–4.2 ms/s`) and GPU/disk/battery polling while collapsed and hidden (dropping collapsed telemetry sample time from `3.5–10.5 ms` to `1.1–1.9 ms`).
+  - Throttled `C:\` disk polling to every 10s when open and raised GPU PDH wildcard refresh intervals from 5s → 15s (30s when empty and for adapter memory).
+- **Lower monitor-enumeration fallback frequency (`src/main.rs`):** Stretched the fallback `enumerate_monitors()` check in `sync_overlay_window` from 3s to 30s since `DisplayChangeWatcher` already receives `WM_DISPLAYCHANGE` and `SPI_SETWORKAREA` immediately at 0% idle CPU.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

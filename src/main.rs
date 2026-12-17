@@ -36,7 +36,9 @@ use std::sync::{
     Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
-use telemetry::{current_thread_cpu_us, TelemetryService};
+use telemetry::{
+    current_thread_cpu_us, TelemetryService, MASK_ALL, MASK_BATTERY, MASK_GPU, MASK_NET,
+};
 use windows::Win32::Foundation::{FILETIME, POINT};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
@@ -91,6 +93,32 @@ struct SharedState {
     pill_metrics: PillMetrics,
     auto_hide_fullscreen: bool,
     fullscreen_active: bool,
+}
+
+/// In egui 0.31, `request_repaint()` passes `Duration::ZERO`, which sets `outstanding = 1`
+/// and forces **two** consecutive frames/GL swaps for every single wake-up.
+/// Using a 1ms delay skips the duplicate frame (while still firing immediately once
+/// `predicted_dt` is subtracted inside egui), cutting resting idle UI/OpenGL CPU in half.
+fn request_single_repaint(ctx: &egui::Context) {
+    ctx.request_repaint_after(Duration::from_millis(1));
+}
+
+fn compute_sample_mask(is_open: bool, metrics: &PillMetrics) -> u8 {
+    if is_open {
+        MASK_ALL
+    } else {
+        let mut mask = 0u8;
+        if metrics.gpu_percent {
+            mask |= MASK_GPU;
+        }
+        if metrics.net {
+            mask |= MASK_NET;
+        }
+        if metrics.battery {
+            mask |= MASK_BATTERY;
+        }
+        mask
+    }
 }
 
 fn effective_pill_metrics(metrics: &PillMetrics, has_battery: bool) -> PillMetrics {
@@ -960,7 +988,8 @@ impl NotchApp {
 
         let wake_ctx = ctx.clone();
         let telem_shared = shared.clone();
-        let telemetry = TelemetryService::spawn(move |snap| {
+        let initial_mask = compute_sample_mask(false, &cfg.pill_metrics);
+        let telemetry = TelemetryService::spawn(initial_mask, move |snap| {
             let mut should_wake = true;
             if let Ok(mut st) = telem_shared.0.lock() {
                 // Lightweight 1 Hz fullscreen check (~2us) on the existing telemetry thread
@@ -970,7 +999,7 @@ impl NotchApp {
                         st.fullscreen_active = fs;
                         st.last_pill_key = pill_readout_key(snap, &st.pill_metrics);
                         drop(st);
-                        wake_ctx.request_repaint();
+                        request_single_repaint(&wake_ctx);
                         return;
                     }
                 }
@@ -991,7 +1020,7 @@ impl NotchApp {
                 }
             }
             if should_wake {
-                wake_ctx.request_repaint();
+                request_single_repaint(&wake_ctx);
             }
         });
         let initial_state = if demo_fixed {
@@ -1006,7 +1035,7 @@ impl NotchApp {
 
         let dw_ctx = ctx.clone();
         let display_watcher = DisplayChangeWatcher::spawn(move || {
-            dw_ctx.request_repaint();
+            request_single_repaint(&dw_ctx);
         });
 
         let icon_ctx = ctx.clone();
@@ -1487,7 +1516,9 @@ impl NotchApp {
     fn sync_overlay_window(&mut self, ctx: &egui::Context, ppp: f32, now: Instant) -> Rect {
         let display_changed = self.display_watcher.take_changed();
         let ppp_changed = (ppp - self.last_ppp).abs() > 0.01;
-        let periodic = now.duration_since(self.last_work_check) >= Duration::from_secs(3);
+        // DisplayChangeWatcher handles WM_DISPLAYCHANGE / SPI_SETWORKAREA immediately;
+        // keep only a low-frequency 30s fallback poll to avoid unnecessary monitor enumeration.
+        let periodic = now.duration_since(self.last_work_check) >= Duration::from_secs(30);
 
         if display_changed || ppp_changed || periodic {
             self.last_work_check = now;
@@ -1752,6 +1783,7 @@ impl eframe::App for NotchApp {
                     self.r_spring.snap_to(16.0);
                 }
                 self.anim_active.store(false, Ordering::Relaxed);
+                self.telemetry.set_sample_mask(0);
                 self.perf.vp_cmds += 1;
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 return;
@@ -2848,6 +2880,10 @@ impl eframe::App for NotchApp {
 
         self.was_animating = interactive_anim;
         self.anim_active.store(interactive_anim, Ordering::Relaxed);
+        self.telemetry.set_sample_mask(compute_sample_mask(
+            self.target_open,
+            &self.cfg.pill_metrics,
+        ));
 
         // Determine if OS window has transparent margins around the blob (needs passthrough tracking)
         let has_transparent_margin = (self.win_rect.width() - blob_rect.width()).abs() > 2.0
@@ -2890,7 +2926,7 @@ impl eframe::App for NotchApp {
             let frame_ms = if self.dragging_free { 33 } else { 16 };
             let rem = Duration::from_millis(frame_ms).saturating_sub(update_t0.elapsed());
             if rem.is_zero() {
-                ctx.request_repaint();
+                request_single_repaint(ctx);
             } else {
                 ctx.request_repaint_after(rem);
             }

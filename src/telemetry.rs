@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -48,8 +48,16 @@ pub struct TelemetrySnapshot {
     pub gpu_temp_c: Option<f32>,
 }
 
+/// Bitmask selecting which optional telemetry subsystems to poll on each 1 Hz tick.
+pub const MASK_GPU: u8 = 1 << 0;
+pub const MASK_NET: u8 = 1 << 1;
+pub const MASK_DISK: u8 = 1 << 2;
+pub const MASK_BATTERY: u8 = 1 << 3;
+pub const MASK_ALL: u8 = MASK_GPU | MASK_NET | MASK_DISK | MASK_BATTERY;
+
 pub struct TelemetryCollector {
     query: isize,
+    gpu_query: isize,
     cpu_time: Option<isize>,
     cpu_perf: Option<isize>,
     cpu_freq: Option<isize>,
@@ -58,6 +66,7 @@ pub struct TelemetryCollector {
     gpu_mem_dedicated: HashMap<String, isize>,
     gpu_mem_shared: HashMap<String, isize>,
     gpu_refresh_tick: u32,
+    disk_refresh_tick: u32,
     last_net: Option<(u64, u64, Instant)>,
     pub cpu_history: VecDeque<f32>,
     pub latest: TelemetrySnapshot,
@@ -92,9 +101,6 @@ impl TelemetryCollector {
         let mut cpu_perf = None;
         let mut cpu_freq = None;
         let mut temp_counters = Vec::new();
-        let mut gpu_engine_counters = HashMap::new();
-        let mut gpu_mem_dedicated = HashMap::new();
-        let mut gpu_mem_shared = HashMap::new();
 
         unsafe {
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) == ERROR_SUCCESS.0 {
@@ -115,22 +121,6 @@ impl TelemetryCollector {
                     }
                 }
 
-                Self::sync_wildcard_counters(
-                    query,
-                    r"\GPU Engine(*engtype_3D)\Utilization Percentage",
-                    &mut gpu_engine_counters,
-                );
-                Self::sync_wildcard_counters(
-                    query,
-                    r"\GPU Adapter Memory(*)\Dedicated Usage",
-                    &mut gpu_mem_dedicated,
-                );
-                Self::sync_wildcard_counters(
-                    query,
-                    r"\GPU Adapter Memory(*)\Shared Usage",
-                    &mut gpu_mem_shared,
-                );
-
                 // Initial prime collection (PDH rate counters require 2 samples)
                 let _ = PdhCollectQueryData(query);
             }
@@ -140,19 +130,22 @@ impl TelemetryCollector {
 
         let mut collector = Self {
             query,
+            gpu_query: 0,
             cpu_time,
             cpu_perf,
             cpu_freq,
             temp_counters,
-            gpu_engine_counters,
-            gpu_mem_dedicated,
-            gpu_mem_shared,
+            gpu_engine_counters: HashMap::new(),
+            gpu_mem_dedicated: HashMap::new(),
+            gpu_mem_shared: HashMap::new(),
             gpu_refresh_tick: 0,
-            last_net: Self::read_net_totals().map(|(rx, tx)| (rx, tx, Instant::now())),
+            disk_refresh_tick: 0,
+            last_net: None,
             cpu_history: history,
             latest: TelemetrySnapshot::default(),
         };
-        collector.sample();
+        // Prime disk & battery once at startup; GPU & network are polled lazily when visible.
+        let _ = collector.sample_timed(MASK_DISK | MASK_BATTERY);
         collector
     }
 
@@ -277,12 +270,25 @@ impl TelemetryCollector {
         }
     }
 
+    #[allow(dead_code)]
     pub fn sample(&mut self) {
-        let _ = self.sample_timed();
+        let _ = self.sample_timed(MASK_ALL);
     }
 
-    pub fn sample_timed(&mut self) -> (u64, u64) {
-        let mut snap = TelemetrySnapshot::default();
+    pub fn sample_timed(&mut self, mask: u8) -> (u64, u64) {
+        // Carry forward slowly-changing cached fields when their subsystem is skipped while collapsed
+        let prev = self.latest.clone();
+        let mut snap = TelemetrySnapshot {
+            disk_free_gb: prev.disk_free_gb,
+            disk_total_gb: prev.disk_total_gb,
+            disk_used_percent: prev.disk_used_percent,
+            battery: prev.battery,
+            gpu_percent: prev.gpu_percent,
+            gpu_vram_used_mb: prev.gpu_vram_used_mb,
+            gpu_vram_shared_mb: prev.gpu_vram_shared_mb,
+            gpu_temp_c: prev.gpu_temp_c,
+            ..Default::default()
+        };
         let pdh_t0 = Instant::now();
 
         unsafe {
@@ -303,12 +309,12 @@ impl TelemetryCollector {
                         let c = (kelvin - 273.15) as f32;
                         if c > 5.0 && c < 130.0 {
                             max_temp = Some(match max_temp {
-                                Some(prev) => prev.max(c),
+                                Some(prev_t) => prev_t.max(c),
                                 None => c,
                             });
                             if is_gpu {
                                 max_gpu_temp = Some(match max_gpu_temp {
-                                    Some(prev) => prev.max(c),
+                                    Some(prev_t) => prev_t.max(c),
                                     None => c,
                                 });
                             }
@@ -316,68 +322,94 @@ impl TelemetryCollector {
                     }
                 }
                 snap.temp_c = max_temp;
-                snap.gpu_temp_c = max_gpu_temp;
+                if max_gpu_temp.is_some() {
+                    snap.gpu_temp_c = max_gpu_temp;
+                }
+            }
 
-                // GPU 3D utilization: sum per-adapter LUID so multi-GPU systems report the busiest GPU (0..=100%)
-                if !self.gpu_engine_counters.is_empty() {
-                    let mut per_luid: HashMap<&str, f64> = HashMap::new();
-                    let mut any_valid = false;
-                    for (path, &handle) in &self.gpu_engine_counters {
-                        if let Some(v) = Self::read_double(Some(handle)) {
-                            if v.is_finite() && v >= 0.0 {
-                                any_valid = true;
-                                let key = extract_gpu_luid(path);
-                                *per_luid.entry(key).or_insert(0.0) += v;
+            // Separate GPU PDH query: only polled when dashboard is open or GPU % is shown on pill!
+            if (mask & MASK_GPU) != 0 {
+                if self.gpu_query == 0 {
+                    let mut gq: isize = 0;
+                    if PdhOpenQueryW(PCWSTR::null(), 0, &mut gq) == ERROR_SUCCESS.0 {
+                        self.gpu_query = gq;
+                        Self::sync_wildcard_counters(
+                            gq,
+                            r"\GPU Engine(*engtype_3D)\Utilization Percentage",
+                            &mut self.gpu_engine_counters,
+                        );
+                        Self::sync_wildcard_counters(
+                            gq,
+                            r"\GPU Adapter Memory(*)\Dedicated Usage",
+                            &mut self.gpu_mem_dedicated,
+                        );
+                        Self::sync_wildcard_counters(
+                            gq,
+                            r"\GPU Adapter Memory(*)\Shared Usage",
+                            &mut self.gpu_mem_shared,
+                        );
+                        let _ = PdhCollectQueryData(gq);
+                        self.gpu_refresh_tick = 0;
+                    }
+                }
+
+                if self.gpu_query != 0 && PdhCollectQueryData(self.gpu_query) == ERROR_SUCCESS.0 {
+                    // GPU 3D utilization: sum per-adapter LUID so multi-GPU systems report the busiest GPU (0..=100%)
+                    snap.gpu_percent = None;
+                    if !self.gpu_engine_counters.is_empty() {
+                        let mut per_luid: HashMap<&str, f64> = HashMap::new();
+                        let mut any_valid = false;
+                        for (path, &handle) in &self.gpu_engine_counters {
+                            if let Some(v) = Self::read_double(Some(handle)) {
+                                if v.is_finite() && v >= 0.0 {
+                                    any_valid = true;
+                                    let key = extract_gpu_luid(path);
+                                    *per_luid.entry(key).or_insert(0.0) += v;
+                                }
                             }
                         }
+                        if any_valid {
+                            let peak = per_luid.values().copied().fold(0.0_f64, f64::max);
+                            snap.gpu_percent = Some((peak as f32).clamp(0.0, 100.0));
+                        }
                     }
-                    if any_valid {
-                        let peak = per_luid.values().copied().fold(0.0_f64, f64::max);
-                        snap.gpu_percent = Some((peak as f32).clamp(0.0, 100.0));
-                    }
+
+                    // GPU Adapter Memory (bytes -> MB)
+                    snap.gpu_vram_used_mb = Self::sum_counters(&self.gpu_mem_dedicated)
+                        .filter(|&b| b > 0.0)
+                        .map(|b| (b / (1024.0 * 1024.0)) as f32);
+                    snap.gpu_vram_shared_mb = Self::sum_counters(&self.gpu_mem_shared)
+                        .filter(|&b| b > 0.0)
+                        .map(|b| (b / (1024.0 * 1024.0)) as f32);
                 }
 
-                // GPU Adapter Memory (bytes -> MB)
-                let ded_bytes = Self::sum_counters(&self.gpu_mem_dedicated);
-                if let Some(b) = ded_bytes {
-                    if b > 0.0 {
-                        snap.gpu_vram_used_mb = Some((b / (1024.0 * 1024.0)) as f32);
-                    }
+                // Periodically refresh dynamic GPU PDH engine instances (every 15s, or 30s if none found)
+                // and adapter memory instances (every 30s) to stay accurate without spiking 1 Hz samples.
+                self.gpu_refresh_tick = self.gpu_refresh_tick.wrapping_add(1);
+                let engine_interval = if self.gpu_engine_counters.is_empty() {
+                    30
+                } else {
+                    15
+                };
+                if self.gpu_refresh_tick.is_multiple_of(engine_interval) {
+                    Self::sync_wildcard_counters(
+                        self.gpu_query,
+                        r"\GPU Engine(*engtype_3D)\Utilization Percentage",
+                        &mut self.gpu_engine_counters,
+                    );
                 }
-                let sh_bytes = Self::sum_counters(&self.gpu_mem_shared);
-                if let Some(b) = sh_bytes {
-                    if b > 0.0 {
-                        snap.gpu_vram_shared_mb = Some((b / (1024.0 * 1024.0)) as f32);
-                    }
+                if self.gpu_refresh_tick.is_multiple_of(30) {
+                    Self::sync_wildcard_counters(
+                        self.gpu_query,
+                        r"\GPU Adapter Memory(*)\Dedicated Usage",
+                        &mut self.gpu_mem_dedicated,
+                    );
+                    Self::sync_wildcard_counters(
+                        self.gpu_query,
+                        r"\GPU Adapter Memory(*)\Shared Usage",
+                        &mut self.gpu_mem_shared,
+                    );
                 }
-            }
-
-            // Periodically refresh dynamic GPU PDH engine instances (every 5s, or 10s if none found)
-            // and adapter memory instances (every 15s) to stay accurate without spiking 1 Hz samples.
-            self.gpu_refresh_tick = self.gpu_refresh_tick.wrapping_add(1);
-            let engine_interval = if self.gpu_engine_counters.is_empty() {
-                10
-            } else {
-                5
-            };
-            if self.gpu_refresh_tick.is_multiple_of(engine_interval) {
-                Self::sync_wildcard_counters(
-                    self.query,
-                    r"\GPU Engine(*engtype_3D)\Utilization Percentage",
-                    &mut self.gpu_engine_counters,
-                );
-            }
-            if self.gpu_refresh_tick.is_multiple_of(15) {
-                Self::sync_wildcard_counters(
-                    self.query,
-                    r"\GPU Adapter Memory(*)\Dedicated Usage",
-                    &mut self.gpu_mem_dedicated,
-                );
-                Self::sync_wildcard_counters(
-                    self.query,
-                    r"\GPU Adapter Memory(*)\Shared Usage",
-                    &mut self.gpu_mem_shared,
-                );
             }
         }
         let pdh_us = pdh_t0.elapsed().as_micros() as u64;
@@ -397,36 +429,44 @@ impl TelemetryCollector {
                 snap.ram_percent = ((used_gb / total_gb) * 100.0) as f32;
             }
 
-            // Storage C:\
-            let drive = to_wide("C:\\");
-            let mut free_avail: u64 = 0;
-            let mut total_bytes: u64 = 0;
-            let mut total_free: u64 = 0;
-            if GetDiskFreeSpaceExW(
-                PCWSTR(drive.as_ptr()),
-                Some(&mut free_avail),
-                Some(&mut total_bytes),
-                Some(&mut total_free),
-            )
-            .is_ok()
-                && total_bytes > 0
-            {
-                let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                let free_gb = free_avail as f64 / (1024.0 * 1024.0 * 1024.0);
-                snap.disk_total_gb = total_gb as f32;
-                snap.disk_free_gb = free_gb as f32;
-                snap.disk_used_percent = (((total_gb - free_gb) / total_gb) * 100.0) as f32;
+            // Storage C:\ (only polled when open, and throttled to every 10s since disk space changes slowly)
+            if (mask & MASK_DISK) != 0 {
+                if self.disk_refresh_tick.is_multiple_of(10) || snap.disk_total_gb <= 0.0 {
+                    let drive = to_wide("C:\\");
+                    let mut free_avail: u64 = 0;
+                    let mut total_bytes: u64 = 0;
+                    let mut total_free: u64 = 0;
+                    if GetDiskFreeSpaceExW(
+                        PCWSTR(drive.as_ptr()),
+                        Some(&mut free_avail),
+                        Some(&mut total_bytes),
+                        Some(&mut total_free),
+                    )
+                    .is_ok()
+                        && total_bytes > 0
+                    {
+                        let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let free_gb = free_avail as f64 / (1024.0 * 1024.0 * 1024.0);
+                        snap.disk_total_gb = total_gb as f32;
+                        snap.disk_free_gb = free_gb as f32;
+                        snap.disk_used_percent = (((total_gb - free_gb) / total_gb) * 100.0) as f32;
+                    }
+                }
+                self.disk_refresh_tick = self.disk_refresh_tick.wrapping_add(1);
             }
 
-            // Battery (auto-hide when absent: BatteryFlag bit 128 = No system battery)
-            let mut power = SYSTEM_POWER_STATUS::default();
-            if GetSystemPowerStatus(&mut power).is_ok() {
-                let no_battery = (power.BatteryFlag & 128) != 0 || power.BatteryFlag == 255;
-                if !no_battery && power.BatteryLifePercent <= 100 {
-                    snap.battery = Some(BatteryInfo {
-                        percent: power.BatteryLifePercent,
-                        charging: power.ACLineStatus == 1 || (power.BatteryFlag & 8) != 0,
-                    });
+            // Battery (only polled when open or Battery shown on pill; bit 128 = No system battery)
+            if (mask & MASK_BATTERY) != 0 {
+                snap.battery = None;
+                let mut power = SYSTEM_POWER_STATUS::default();
+                if GetSystemPowerStatus(&mut power).is_ok() {
+                    let no_battery = (power.BatteryFlag & 128) != 0 || power.BatteryFlag == 255;
+                    if !no_battery && power.BatteryLifePercent <= 100 {
+                        snap.battery = Some(BatteryInfo {
+                            percent: power.BatteryLifePercent,
+                            charging: power.ACLineStatus == 1 || (power.BatteryFlag & 8) != 0,
+                        });
+                    }
                 }
             }
 
@@ -434,18 +474,22 @@ impl TelemetryCollector {
             snap.uptime_secs = GetTickCount64() / 1000;
         }
 
-        // Network rate
+        // Network rate (only polled when open or Net shown on pill; saves 1.3-4.2ms/s while collapsed!)
         let net_t0 = Instant::now();
-        if let Some((rx, tx)) = Self::read_net_totals() {
-            let now = Instant::now();
-            if let Some((prev_rx, prev_tx, prev_t)) = self.last_net {
-                let dt = now.duration_since(prev_t).as_secs_f64();
-                if dt > 0.1 {
-                    snap.net_rx_bps = rx.saturating_sub(prev_rx) as f64 / dt;
-                    snap.net_tx_bps = tx.saturating_sub(prev_tx) as f64 / dt;
+        if (mask & MASK_NET) != 0 {
+            if let Some((rx, tx)) = Self::read_net_totals() {
+                let now = Instant::now();
+                if let Some((prev_rx, prev_tx, prev_t)) = self.last_net {
+                    let dt = now.duration_since(prev_t).as_secs_f64();
+                    if dt > 0.1 {
+                        snap.net_rx_bps = rx.saturating_sub(prev_rx) as f64 / dt;
+                        snap.net_tx_bps = tx.saturating_sub(prev_tx) as f64 / dt;
+                    }
                 }
+                self.last_net = Some((rx, tx, now));
             }
-            self.last_net = Some((rx, tx, now));
+        } else {
+            self.last_net = None;
         }
         let net_us = net_t0.elapsed().as_micros() as u64;
 
@@ -500,6 +544,8 @@ pub fn current_thread_cpu_us() -> u64 {
 pub struct TelemetryService {
     state: Arc<Mutex<TelemetryState>>,
     stop: Arc<(Mutex<bool>, Condvar)>,
+    sample_mask: Arc<AtomicU8>,
+    refresh_now: Arc<AtomicBool>,
     pub thread_cpu_us: Arc<AtomicU64>,
     pub last_sample_us: Arc<AtomicU64>,
     pub last_pdh_us: Arc<AtomicU64>,
@@ -508,7 +554,7 @@ pub struct TelemetryService {
 }
 
 impl TelemetryService {
-    pub fn spawn<F>(on_update: F) -> Self
+    pub fn spawn<F>(initial_mask: u8, on_update: F) -> Self
     where
         F: Fn(&TelemetrySnapshot) + Send + 'static,
     {
@@ -519,6 +565,8 @@ impl TelemetryService {
         };
         let state = Arc::new(Mutex::new(initial));
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let sample_mask = Arc::new(AtomicU8::new(initial_mask));
+        let refresh_now = Arc::new(AtomicBool::new(false));
         let thread_cpu_us = Arc::new(AtomicU64::new(0));
         let last_sample_us = Arc::new(AtomicU64::new(0));
         let last_pdh_us = Arc::new(AtomicU64::new(0));
@@ -527,6 +575,8 @@ impl TelemetryService {
 
         let state_ref = state.clone();
         let stop_ref = stop.clone();
+        let mask_ref = sample_mask.clone();
+        let refresh_ref = refresh_now.clone();
         let cpu_ref = thread_cpu_us.clone();
         let sample_ref = last_sample_us.clone();
         let pdh_ref = last_pdh_us.clone();
@@ -537,15 +587,19 @@ impl TelemetryService {
             let mut stopped = lock.lock().unwrap();
             while !*stopped {
                 // Block cleanly on Condvar until the exact next 1s tick (zero spin, instant shutdown!)
-                let (guard, _) = cvar.wait_timeout(stopped, Duration::from_secs(1)).unwrap();
-                stopped = guard;
-                if *stopped {
-                    break;
+                if !refresh_ref.swap(false, Ordering::AcqRel) {
+                    let (guard, _) = cvar.wait_timeout(stopped, Duration::from_secs(1)).unwrap();
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    refresh_ref.store(false, Ordering::Release);
                 }
                 drop(stopped);
 
+                let mask = mask_ref.load(Ordering::Relaxed);
                 let t0 = Instant::now();
-                let (pdh_us, net_us) = collector.sample_timed();
+                let (pdh_us, net_us) = collector.sample_timed(mask);
                 sample_ref.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                 pdh_ref.store(pdh_us, Ordering::Relaxed);
                 net_ref.store(net_us, Ordering::Relaxed);
@@ -566,11 +620,22 @@ impl TelemetryService {
         Self {
             state,
             stop,
+            sample_mask,
+            refresh_now,
             thread_cpu_us,
             last_sample_us,
             last_pdh_us,
             last_net_us,
             version,
+        }
+    }
+
+    pub fn set_sample_mask(&self, mask: u8) {
+        let prev = self.sample_mask.swap(mask, Ordering::Relaxed);
+        let newly_enabled = mask & !prev;
+        if (newly_enabled & (MASK_GPU | MASK_NET | MASK_DISK)) != 0 {
+            self.refresh_now.store(true, Ordering::Release);
+            self.stop.1.notify_one();
         }
     }
 
@@ -598,6 +663,9 @@ impl Drop for TelemetryCollector {
         unsafe {
             if self.query != 0 {
                 let _ = PdhCloseQuery(self.query);
+            }
+            if self.gpu_query != 0 {
+                let _ = PdhCloseQuery(self.gpu_query);
             }
         }
     }
