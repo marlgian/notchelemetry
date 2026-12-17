@@ -1,0 +1,104 @@
+# Changelog
+
+All notable changes to **NOTCHelemetry** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+- **Open-source release preparation:** Added MIT `LICENSE`, `THIRD_PARTY_NOTICES.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, GitHub issue/PR templates, Windows CI workflow (`cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release`, `cargo test`), Dependabot config, and `scripts/release.ps1` with runtime `--remap-path-prefix` and SHA-256 output.
+- **Demo & clean capture support:** Added `--demo` (`NOTCH_DEMO=1`) isolated config mode using built-in Windows apps via `%SystemRoot%`, `--demo-fixed` synthetic telemetry mode, and clean privacy-verified README screenshots & GIFs under `docs/images/`.
+
+### Changed
+- **Windows MSI installer polish:** Replaced the installer license text with the MIT License (`Copyright (c) 2026 MarlGian`) plus the unslop CC BY 4.0 attribution, replaced the default WiX dialog/banner graphics with custom NOTCHelemetry notch icon bitmaps (`installer/banner.bmp`, `installer/dialog.bmp`), and made **Run on Windows startup** and **Add Desktop icon** optional features off by default (`Level="1000"`).
+- **CPU chart startup:** Stopped pre-filling 60 zero samples at startup; the CPU load chart now begins at the first real telemetry sample with a soft left-edge fade-in so there is no hard vertical cliff on the left.
+
+### Fixed
+- **Right-edge vertical pill alignment & high-DPI startup:** Accounted for Windows' `SM_CXMINTRACK` minimum top-level window width (`144px` floor) so narrow Right-docked pills sit flush against the right screen edge, and synchronized DPI-scaled work-area coordinates on frame 1.
+- **Font fallback & Settings footer:** Enabled `eframe` `default_fonts` fallback behind runtime `%SystemRoot%\Fonts` loading, added `8px` breathing room to Settings footer height, and resolved all Clippy warnings.
+
+## [0.5.1] - 2026-12-17
+
+### Removed
+- **All ambient / idle motion:** Removed breathing (scale and corner-radius drift), periodic jiggle bursts (`Calm` / `Playful`), CPU-reactive radial pulses, warm/crit temperature glow pulses, idle burst timers / PRNG scheduler, and the `Idle motion` Settings control and config field (legacy `config.json` files with `"idle_motion"` still load without error via serde's unknown-field ignoring, and `"idle_motion"` is no longer written).
+- **Unused OS focus/power guards:** Removed `SHQueryUserNotificationState` (fullscreen/presentation/locked) and `GetSystemPowerStatus` (Battery Saver) idle-suppression guards; kept `SPI_GETCLIENTAREAANIMATION` solely to shorten/skip open/close and drag animations when Windows Reduce Motion is enabled.
+- **24-point idle perimeter & adaptive idle overlay margins:** Replaced with a single fixed 48-point corner-weighted perimeter (`sample_rounded_rect_perimeter`) for smooth, round pill corners during interactions, settling cleanly to an exact rigid rounded rect once springs reach rest (`0.05px` / `0.05px/s`).
+
+### Changed
+- **Interaction-only animation & zero resting repaints:** Kept open/close springs, press squash, release bounce, ripple rings, hover lean, dragging physics (velocity squash/stretch, magnetic edge docking, ghost preview, landing squash, gooey neck, Drag Guides), and the **Click & drag physics** Settings toggle. Resting windows schedule zero repaints beyond the 1 Hz telemetry refresh when visible.
+
+## [0.5.0] - 2026-12-17
+
+### Added
+- **Spring Physics Core (`src/physics.rs`):** Replaced `NotchTween` with a fixed-`1/240s`-substep semi-implicit Euler `Spring` / `Spring2D` integrator driving width, height, corner radius, position, scale, hover lean, and open cross-fade independently.
+- **Soft-Body Gooey Blob (`GooeyBlob`):**
+  - 48-point perimeter soft-body loop with rest springs, neighbor wave coupling, bezel-side anchoring, Catmull-Rom smoothing, and a `poke()` impulse API.
+  - Tactile interaction feedback: press squash (`0.94x` + local dent), release bounce + expanding accent ripple ring, hover lean, velocity squash-and-stretch while dragging, CPU-spike radial pulse, and a stretching metaball-style gooey neck near screen edges.
+- **Free Drag & Magnetic Edge Docking:**
+  - Drag the notch freely anywhere across the primary monitor's work area (`SNAP_RADIUS = 96px` magnetic snap zones on Top, Bottom, Left, and Right with animated accent edge glow, translucent ghost pill outline, magnetic pull, corner tie-breaking, and elastic landing squash + ripple).
+  - Dragging while expanded smoothly collapses with the spring close animation before transitioning into free drag.
+  - Added hidden `allow_floating` config flag (`#[serde(default)]`, default `false`).
+- **Drag Guides ("Never Get Lost" Overlay):**
+  - Lightweight alignment overlay while dragging (`120ms` fade-in / `200ms` fade-out, static under Reduce Motion, zero idle CPU): contrasting `6px/6px` dashed center crosshair + `10px` ring/dot + `25%/75%` edge ticks, non-overlapping `96px` Voronoi edge snap bands with winning-edge highlight & label chips, smoothly sliding translucent ghost pill with `"CENTER"` detent bounce, and a live tabular-monospace position readout chip.
+  - Off-screen safety: `24px` minimum visible clamp, edge chevron pointing toward off-screen cursors, `Esc` drag-cancel spring-back with shake, double-click pill / Settings **Reset position** to Top-center.
+  - Settings controls (`Show drag guides`, `Guide intensity: Subtle / Normal`, `Reset position`) stored backward-compatibly with `#[serde(default)]`.
+- **Performance Profiling & Extreme CPU Optimization (`--perf` / `NOTCH_PERF=1`):**
+  - Enabled release profile `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`.
+  - Removed per-second internal `animate_value_with_time` repaint storms on 1 Hz telemetry, cached CPU chart spline/gradient mesh at 1 Hz, converted telemetry & watcher threads to zero-spin `Condvar` blocking (0% polling when collapsed), exact-pill zero-margin collapsed windowing, and made `IdleMotion` opt-in (`Off` default) — cutting steady-state CPU to **0.06% collapsed idle** and **< 0.5% open static**.
+  - Added `--perf` per-second diagnostics logging FPS, `update()` avg/max ms, repaints, `ViewportCommand` count, and per-thread `GetThreadTimes` + PDH/network breakdown.
+- **Diagnostics & Unit Tests:** Added `--debug-anim`, `--perf`, and 14 unit tests covering fixed-substep spring integration, soft-body propagation, corner tie-breaking, center snap detent, `24px` off-screen clamp, zero-sliver rounded corners, icon extraction, and config backward compatibility.
+
+### Fixed
+- **Top-right corner dark sliver/triangle:** Replaced arc-length resampled/mitered settled contours and overlapping bezel seam strokes with exact circular-arc rounded rects (`build_exact_rounded_rect`), bezel-plane clamping during wobble, and open free-edge contour stroking (`draw_free_contour_stroke`) across all 4 dock edges and light/dark themes.
+- **Pill/header click close animation:** Eliminated the accidental 1-frame drag-snap on pill/header clicks by adding a `6px` drag threshold, routing every close trigger (pill/header click, collapse chevron, Close `X`, outside-click dismiss, drag-while-expanded) through one `request_close()` spring path.
+
+## [0.4.0] - 2026-12-17
+
+### Added
+- **Modern Fluent / Dynamic Island UI redesign:**
+  - Consistent 8px spacing grid (`16px` window padding, `14px` card padding, `10px` gaps, `16px` card radius).
+  - Tonal borderless card surfaces with subtle `1px` top inner highlights across `Dark`, `Light`, and `Custom` themes (including high-luminance custom backgrounds).
+  - Typography hierarchy using Segoe UI Variable (fallback Segoe UI) + separate semibold family for titles/uppercase labels + tabular monospace for live-updating numbers.
+  - Redesigned header with glowing status dot and `28x28` borderless circular icon buttons with soft hover and pressed states.
+  - Hero CPU & Temperature tiles with smoothly animated numbers (`0.35s`), a thin CPU circular ring gauge, and a rounded color-coded temperature status chip.
+  - Upgraded 60-second CPU chart with Catmull-Rom spline smoothing, vertical accent gradient fill, faint dashed `25% / 50% / 75%` gridlines, glowing live endpoint, top-right `Peak` chip, and hover crosshair tooltip chip (`% · time`).
+  - Thick `6px` animated gradient progress bars for Memory, Storage `C:`, and auto-hiding Battery, plus tonal chips with tiny vector icons for Network Down, Network Up, and Uptime.
+  - Compact `32px` collapsed pill without dot separators, using value + muted unit pairs on Top/Bottom and a vertical instrument strip on Left/Right.
+  - Redesigned Settings screen with a sliding animated segmented theme selector, circular color swatches and presets with accent rings, and animated toggle switches.
+- **Quick Launch real app icons:**
+  - `44x44` rounded tiles rendering lazily cached `28x28` Windows Shell icons extracted on a COM-initialized background thread via `SHCreateItemFromParsingName` / `IShellItemImageFactory` (64×64 alpha) with `ExtractIconExW` and `SHGetFileInfoW` fallbacks.
+  - `.lnk` shortcut resolution via `IShellLinkW` + `IPersistFile` so target icons appear cleanly without shortcut arrow overlays, plus support for UWP/Store app shortcuts and a rounded accent letter fallback.
+  - Smooth `1.06x` hover lift, dashed rounded `+` tile, and automatic cache cleanup on shortcut removal.
+- **Background telemetry service (`TelemetryService`):** Moved 1 Hz PDH, memory, disk, battery, and network sampling off the UI thread onto a dedicated background thread with non-blocking `try_snapshot()` reads during animations.
+- **Unit & acceptance test suite:** Added automated tests covering `.exe`, `.lnk`, UWP/Store, and missing-file icon extraction, backward-compatible `config.json` loading, theme contrast, and 60Hz open/close animation verification across all 4 dock edges.
+
+### Fixed
+- **Close animation snap:** Routed all open/close triggers (pill click, collapse chevron, Close `X`, outside-click dismiss) through a single wall-clock `NotchTween` path (`0.42s` open / `0.32s` close) using mirrored curves (`ease_out_quad` + `cubic-bezier(0.33, 0.0, 0.20, 1.0)`), ensuring `15+` smooth frames on close as well as open.
+- **Window resize flash/hitch:** Kept the OS window at a fixed expanded size and dynamically toggled `WS_EX_TRANSPARENT` click-through (`ViewportCommand::MousePassthrough`) outside the visible pill/panel rect.
+- **Collapsed pill text drift & empty dark box:** Anchored collapsed pill content to a fixed docked-edge rect (`0px` drift) and overlapped the pill fade-out (`0.00–0.35`) with the staggered dashboard reveal (`0.15–0.83`).
+- **First-frame animation jump & edge shimmer:** Seeded frame 1 of every animation at `1/120s`, interpolated outer notch corner radii as `f32`, and snapped geometry to physical pixels.
+- **Dead space at bottom of expanded panel:** Computed exact content-driven panel heights for Telemetry (with/without battery, 1–2 Quick Launch rows) and Settings.
+- **Documentation:** Corrected `README.md` to accurately describe click-to-open behavior (replacing outdated hover-to-open wording) and updated `installer/NOTCHelemetry.wxs` to version `0.4.0.0`.
+
+## [0.3.0] - 2026-12-16
+
+### Added
+- Click-to-open notch interaction with pin toggle, collapse chevron, and outside-click dismiss.
+- Custom vector icons (`src/icons.rs`) for settings, back arrow, pushpin, collapse chevron, close `X`, and `+`.
+- RAM readout in the collapsed notch and 4-edge hold-and-drag docking (`Top`, `Bottom`, `Left`, `Right`) with a vertical side instrument strip.
+- Embedded custom transparent notch application icon into `NOTCHelemetry.exe` and the `.msi` installer.
+
+### Fixed
+- Eliminated 60fps idle repaint loop so idle CPU stays near 0%.
+
+## [0.2.0] - 2026-12-16
+
+### Added
+- Renamed project to **NOTCHelemetry**.
+- Smooth open/close fade transitions, Quick Launch shortcuts (`%APPDATA%\NOTCHelemetry\config.json`), `Dark` / `Light` / `Custom` themes with curated presets, and per-user MSI installer options (`Run on Windows startup`, `Add Desktop icon`).
+
+## [0.1.0] - 2026-12-16
+
+### Added
+- Initial Windows desktop notch hardware monitor built with `eframe` / `egui` and native Win32/PDH APIs (CPU, frequency, temperature, 60s load chart, RAM, storage, network, uptime, auto-hiding battery) plus WiX `.msi` installer.

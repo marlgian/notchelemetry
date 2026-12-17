@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+/dist/
+*.pdb
+*.exe
+
+# Windows Installer (WiX)
+*.msi
+*.wixobj
+*.wixpdb
+
+# Logs, benchmarks, local configs & secrets
+*.log
+notchelemetry_debug_anim.log
+notchelemetry_perf.log
+config.json
+.env
+.env.*
+*.pfx
+*.snk
+*.bundle
+
+# IDE & OS metadata
+.vs/
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
+.DS_Store
