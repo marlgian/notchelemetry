@@ -335,7 +335,7 @@ fn compute_expanded_height(
         let physics_h = 72.0;
         let guides_h = 176.0;
         let sys_h = 136.0;
-        let footer_h = 38.0;
+        let footer_h = 52.0;
         WIN_PAD * 2.0
             + header_h
             + theme_h
