@@ -60,7 +60,11 @@ fn main() -> eframe::Result<()> {
 
     let monitors = enumerate_monitors();
     let init_mon = resolve_monitor(&monitors, cfg.monitor_id.as_deref());
-    let work = init_mon.work_rect_for_ppp(1.0);
+    #[cfg(target_os = "linux")]
+    let init_ppp = init_mon.scale.max(1.0);
+    #[cfg(not(target_os = "linux"))]
+    let init_ppp = 1.0;
+    let work = init_mon.work_rect_for_ppp(init_ppp);
     // Start directly as the exact-size pill (0 transparent margin)
     // so resting CPU is <0.3% and the watcher thread blocks on a Condvar with zero polling.
     let init_col = collapsed_size(cfg.dock_edge, &cfg.pill_metrics, false);
@@ -75,9 +79,18 @@ fn main() -> eframe::Result<()> {
         .with_always_on_top()
         .with_taskbar(false);
 
+    // On Linux X11, mark the window as a DOCK before mapping (ignored by egui-winit on Wayland).
+    // `override_redirect` stays disabled; `configure_x11_overlay_window` writes `_NET_WM_STATE`
+    // (including `_NET_WM_STATE_ABOVE`) pre-map and reapplies it via ClientMessage after mapping.
+    #[cfg(target_os = "linux")]
+    let viewport = viewport.with_window_type(egui::X11WindowType::Dock);
+
     let options = eframe::NativeOptions {
         viewport,
         vsync: true,
+        // Prevent restoring persisted window geometry over docked placement if `persistence` is ever enabled.
+        #[cfg(target_os = "linux")]
+        persist_window: false,
         ..Default::default()
     };
 
@@ -85,6 +98,10 @@ fn main() -> eframe::Result<()> {
         "NOTCHelemetry",
         options,
         Box::new(move |cc| {
+            #[cfg(target_os = "linux")]
+            if let Some(win_id) = platform::extract_x11_window_id(cc) {
+                let _ = platform::configure_x11_overlay_window(win_id);
+            }
             configure_fonts(&cc.egui_ctx);
             configure_style(&cc.egui_ctx);
             let gl_info = if let Some(gl) = &cc.gl {

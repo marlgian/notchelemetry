@@ -29,6 +29,36 @@ impl eframe::App for NotchApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        if !self.x11_overlay_synced {
+            let first_probe = self.x11_window_id.is_none();
+            if first_probe {
+                self.x11_window_id = crate::platform::extract_x11_window_id(_frame);
+            }
+            match self.x11_window_id {
+                Some(win_id) => {
+                    if crate::platform::configure_x11_overlay_window(win_id)
+                        || self.start_instant.elapsed() >= Duration::from_secs(2)
+                    {
+                        self.x11_overlay_synced = true;
+                    } else if first_probe {
+                        // On frame 1, eframe calls `window.set_visible(true)` in `post_rendering()`
+                        // after `App::update()`. Queue `AlwaysOnTop` once on winit's own X11
+                        // connection (processed right after mapping) and re-check once viewable.
+                        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                            egui::WindowLevel::AlwaysOnTop,
+                        ));
+                        request_single_repaint(ctx);
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                }
+                None => {
+                    // Non-X11 backend (e.g. Wayland): nothing to sync or retry.
+                    self.x11_overlay_synced = true;
+                }
+            }
+        }
         let update_t0 = Instant::now();
         self.poll_loaded_icons(ctx);
 

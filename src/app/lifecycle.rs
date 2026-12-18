@@ -49,7 +49,11 @@ impl NotchApp {
     ) -> Self {
         let monitors = enumerate_monitors();
         let init_mon = resolve_monitor(&monitors, cfg.monitor_id.as_deref()).clone();
-        let work = init_mon.work_rect_for_ppp(1.0);
+        #[cfg(target_os = "linux")]
+        let init_ppp = init_mon.scale.max(1.0);
+        #[cfg(not(target_os = "linux"))]
+        let init_ppp = 1.0;
+        let work = init_mon.work_rect_for_ppp(init_ppp);
         let col_sz = collapsed_size(cfg.dock_edge, &cfg.pill_metrics, false);
         let init_win = compact_dock_window_rect(work, cfg.dock_edge, cfg.dock_ratio, col_sz, 0.0);
         let init_slot = docked_slot_rect(work, cfg.dock_edge, cfg.dock_ratio, col_sz);
@@ -185,7 +189,7 @@ impl NotchApp {
             last_pill_click: None,
             monitors,
             active_monitor_id: init_mon.id,
-            last_ppp: 1.0,
+            last_ppp: init_ppp,
             display_watcher,
             hidden_for_fullscreen: false,
             fullscreen_override: false,
@@ -196,6 +200,10 @@ impl NotchApp {
             resize_clear_stage: 0,
             compact_shrink_at: None,
             passthrough_applied: false,
+            #[cfg(target_os = "linux")]
+            x11_window_id: None,
+            #[cfg(target_os = "linux")]
+            x11_overlay_synced: false,
             pill_cache: PillGalleyCache::default(),
             chart_cache: ChartCache::default(),
             start_instant: now,
