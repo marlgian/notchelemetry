@@ -1,7 +1,9 @@
+#[cfg(target_os = "windows")]
 use crate::app::diagnostics::demo_shortcuts;
 use crate::config::{AppConfig, DockEdge, GuideIntensity, Palette, PillMetrics, ThemeMode};
 use crate::icons;
 use crate::physics::Spring;
+#[cfg(target_os = "windows")]
 use crate::platform::windows_root_dir;
 use crate::ui::metrics::effective_pill_metrics;
 use crate::ui::{pill_alpha_for_t, smoothstep};
@@ -131,6 +133,7 @@ fn pill_metrics_sizing_and_min_win_floor() {
     );
 }
 
+#[cfg(target_os = "windows")]
 #[test]
 fn extract_icon_from_exe() {
     let notepad = windows_root_dir().join("notepad.exe");
@@ -148,6 +151,7 @@ fn extract_icon_fallback_on_missing_file() {
     assert!(icon.is_none());
 }
 
+#[cfg(target_os = "windows")]
 #[test]
 fn extract_icon_from_lnk_shortcut() {
     let temp_lnk = std::env::temp_dir().join("notchelemetry_test_notepad.lnk");
@@ -170,6 +174,7 @@ fn extract_icon_from_lnk_shortcut() {
     let _ = std::fs::remove_file(temp_lnk);
 }
 
+#[cfg(target_os = "windows")]
 #[test]
 fn demo_shortcuts_use_system_apps_only() {
     let shortcuts = demo_shortcuts();

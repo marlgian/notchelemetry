@@ -1,6 +1,8 @@
 use crate::app::state::NotchApp;
 use crate::config::{AppConfig, AppShortcut, DockEdge, ThemeMode};
-use crate::platform::{current_process_cpu_us, set_cursor_physical, windows_root_dir};
+#[cfg(target_os = "windows")]
+use crate::platform::windows_root_dir;
+use crate::platform::{current_process_cpu_us, set_cursor_physical};
 use crate::telemetry::{self, current_thread_cpu_us};
 use eframe::egui::{self, Rect, ViewportCommand};
 use std::collections::VecDeque;
@@ -72,6 +74,7 @@ impl PerfMonitor {
 }
 
 /// Neutral built-in Windows apps for `--demo` mode (resolved via `%SystemRoot%`, zero user apps).
+#[cfg(target_os = "windows")]
 pub(crate) fn demo_shortcuts() -> Vec<AppShortcut> {
     let win = windows_root_dir();
     let sys32 = win.join("System32");
@@ -91,6 +94,12 @@ pub(crate) fn demo_shortcuts() -> Vec<AppShortcut> {
             path: p.to_string_lossy().into_owned(),
         })
         .collect()
+}
+
+/// Discovered desktop apps for `--demo` mode on Linux (from standard XDG `.desktop` directories).
+#[cfg(target_os = "linux")]
+pub(crate) fn demo_shortcuts() -> Vec<AppShortcut> {
+    crate::config::desktop::demo_desktop_shortcuts()
 }
 
 /// Clearly synthetic telemetry used ONLY when `--demo-fixed` is passed (for reproducible docs captures).

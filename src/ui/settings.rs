@@ -573,11 +573,16 @@ fn render_settings_body(
             Pos2::new(sys_rect.left() + CARD_PAD, sys_rect.top() + 36.0),
             Vec2::new(sys_rect.width() - CARD_PAD * 2.0, 26.0),
         );
+        #[cfg(target_os = "windows")]
+        let startup_label = "Run on Windows startup";
+        #[cfg(not(target_os = "windows"))]
+        let startup_label = "Run on login";
+
         if draw_animated_toggle_row(
             ui,
             ctx,
             row1,
-            "Run on Windows startup",
+            startup_label,
             *startup_enabled,
             pal,
             sys_a,

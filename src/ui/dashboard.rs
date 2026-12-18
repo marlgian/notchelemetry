@@ -421,11 +421,16 @@ pub(crate) fn render_telemetry(
         );
         y += 34.0;
 
+        #[cfg(target_os = "windows")]
+        let storage_label = "STORAGE C:";
+        #[cfg(not(target_os = "windows"))]
+        let storage_label = "STORAGE /";
+
         draw_gradient_bar_row(
             ui.painter(),
             Pos2::new(list_rect.left() + CARD_PAD, y),
             row_w,
-            "STORAGE C:",
+            storage_label,
             &format!("{:.1} GB free", snap.disk_free_gb),
             anim_disk_frac,
             disk_color(snap.disk_used_percent, pal),
