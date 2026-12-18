@@ -98,6 +98,10 @@ pub(crate) struct NotchApp {
     pub(super) resize_clear_stage: u8,
     pub(super) compact_shrink_at: Option<Instant>,
     pub(super) passthrough_applied: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) x11_window_id: Option<u32>,
+    #[cfg(target_os = "linux")]
+    pub(super) x11_overlay_synced: bool,
     pub(super) pill_cache: PillGalleyCache,
     pub(super) chart_cache: ChartCache,
 

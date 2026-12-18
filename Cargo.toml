@@ -46,6 +46,7 @@ windows = { version = "0.58", features = [
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 libc = "0.2"
 png = "0.18"
+raw-window-handle = "0.6"
 x11rb = { version = "0.13", features = ["randr"] }
 
 [target.'cfg(windows)'.build-dependencies]

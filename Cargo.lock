@@ -1351,6 +1351,7 @@ dependencies = [
  "eframe",
  "libc",
  "png",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "windows",

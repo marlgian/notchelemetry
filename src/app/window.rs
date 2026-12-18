@@ -265,6 +265,10 @@ impl NotchApp {
                 self.display_watcher.set_tray_visible(false);
                 self.perf.vp_cmds += 1;
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                #[cfg(target_os = "linux")]
+                if let Some(win_id) = self.x11_window_id {
+                    let _ = crate::platform::configure_x11_overlay_window(win_id);
+                }
                 work = self.sync_overlay_window(ctx, ppp, now);
                 self.telemetry
                     .set_sample_mask(compute_sample_mask(true, &self.cfg.pill_metrics));
@@ -321,6 +325,10 @@ impl NotchApp {
                 self.display_watcher.set_tray_visible(false);
                 self.perf.vp_cmds += 1;
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                #[cfg(target_os = "linux")]
+                if let Some(win_id) = self.x11_window_id {
+                    let _ = crate::platform::configure_x11_overlay_window(win_id);
+                }
                 work = self.sync_overlay_window(ctx, ppp, now);
                 self.telemetry.set_sample_mask(compute_sample_mask(
                     self.target_open,

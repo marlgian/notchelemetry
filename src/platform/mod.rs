@@ -12,6 +12,7 @@ pub(crate) use windows::{
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
-    current_process_cpu_us, get_cursor_logical, get_cursor_physical, is_escape_down,
-    is_left_mouse_down, is_x11_fullscreen_active, set_cursor_physical,
+    configure_x11_overlay_window, current_process_cpu_us, extract_x11_window_id,
+    get_cursor_logical, get_cursor_physical, is_escape_down, is_left_mouse_down,
+    is_x11_fullscreen_active, set_cursor_physical,
 };
