@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-18
+
+### Added
+- **Native Linux support (`src/platform/linux.rs`, `src/monitor/linux.rs`, `src/telemetry/linux.rs`, `src/config/linux.rs`, `src/config/desktop.rs`, `src/icons/linux.rs`):**
+  - **Telemetry (rootless):** CPU utilization via `/proc/stat`, CPU frequency via sysfs `cpufreq` / `/proc/cpuinfo`, memory via `/proc/meminfo`, root filesystem `/` storage via `statvfs`, network throughput via `/proc/net/dev` (skipping `lo` and `down` interfaces), battery via `/sys/class/power_supply/` (skipping peripheral `Device`-scoped batteries), temperatures via `/sys/class/hwmon/` and `/sys/class/thermal/` (separating GPU drivers from CPU/system sensors), GPU utilization & VRAM via DRM sysfs (`amdgpu`/`radeon`/Intel) plus optional `nvidia-smi` fallback when `/dev/nvidiactl` is present, and uptime via `/proc/uptime`.
+  - **Desktop & monitor integration:** Pure-Rust `x11rb` backend (when `DISPLAY` is set) for XRandR multi-monitor detection, `_NET_WORKAREA` exclusion, `Xft.dpi` / `GDK_SCALE` / `QT_SCALE_FACTOR` scaling, blocking RandR/`_NET_WORKAREA` change watcher, global pointer/button/Escape tracking, and `_NET_WM_STATE_FULLSCREEN` detection. Pure Wayland sessions safely fall back to `/sys/class/drm` connector detection and respect compositor input/positioning restrictions (see README/release notes for XWayland usage via `WINIT_UNIX_BACKEND=x11`).
+  - **XDG config & application launcher:** Stores config in `$XDG_CONFIG_HOME/notchelemetry/config.json`, autostart in `~/.config/autostart/notchelemetry.desktop`, and optional desktop shortcut in `~/Desktop/notchelemetry.desktop`. Discovers and parses `.desktop` entries (including Flatpak and Snap export paths), strips field codes from `Exec`, supports `zenity` and `kdialog` file pickers, resolves and decodes XDG theme `.png` icons (with first-letter badge fallback for SVG/missing icons), and respects GTK/KDE reduce-motion settings.
+  - **Build configuration:** Conditionalized `windows` and `winresource` for Windows targets; enabled `eframe` `x11` and `wayland` features plus `libc`, `png`, and `x11rb` (`randr`) for Linux targets.
+
+### Changed
+- **Modular codebase architecture (`src/main.rs`, `src/app/`, `src/ui/`, `src/window/`, `src/platform/`, `src/config/`, `src/icons/`, `src/monitor/`, `src/telemetry/`):**
+  - Refactored `src/main.rs` from 6,205 lines into a lightweight 112-line entry point with zero intended behavioral changes on Windows.
+  - Split application state, lifecycle/watcher threads, window sync, animation, dragging, diagnostics/demo drivers, and frame updates into `src/app/`; decoupled UI rendering, themes, metrics, chart, pill, drag guides, launcher, and settings into `src/ui/`; extracted sizing/docking geometry into `src/window/`; and organized OS-specific backends behind `#[cfg(target_os = ...)]` modules.
+
 ## [0.6.4] - 2026-12-18
 
 ### Added
